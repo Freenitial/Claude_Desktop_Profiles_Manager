@@ -11,20 +11,32 @@
  *    %LOCALAPPDATA%\Packages\<family>\LocalCache: a --user-data-dir that does
  *    not exist yet is created in LocalCache\Roaming (an existing one is used
  *    in place, so a profile folder is always created before its first
- *    launch), and a profile's logs can land in LocalCache\Local.
+ *    launch), and a profile's logs can land in LocalCache\Local. Main's own
+ *    data can be in %LOCALAPPDATA%\Claude-Data instead (profiles.c).
  */
 #include "app.h"
 #include <appmodel.h>
 #include <shobjidl.h>
 #include <string.h>
 
-#define LAUNCH_ARGS_CCH (URL_CCH + 2 * MAX_PATH)   /* --user-data-dir="<folder>" "<link>" */
+#define LAUNCH_ARGS_CCH (URL_CCH + 2 * MAX_PATH)   /* --user-data-dir="<folder>" -- "<link>" */
 
 /* Sideloaded (claude.ai/download) and Microsoft Store package families. */
 static const WCHAR *const kFamilies[] = {
     L"Claude_pzs8sxrjxfjjc",
     L"AnthropicPBC.Claude_fnn82j28hfe8t",
 };
+
+/* The entries of a package that run Claude: the one Windows starts, and the
+ * one Claude starts itself through on Windows 10. */
+static const WCHAR *const kEntries[] = { L"Claude", L"ClaudeDirect" };
+
+BOOL Claude_Identity(int index, WCHAR *out, size_t cch)
+{
+    const int entries = ARRAYSIZE(kEntries);
+    return index >= 0 && index < (int)ARRAYSIZE(kFamilies) * entries &&
+           SUCCEEDED(StringCchPrintfW(out, cch, L"%s!%s", kFamilies[index / entries], kEntries[index % entries]));
+}
 
 /* ------------------------------------------------------------ discovery */
 
@@ -151,6 +163,17 @@ static HRESULT Activate(const WCHAR *aumid, const WCHAR *args, DWORD *pid)
     return hr;
 }
 
+/* Windows is replacing Claude's package: it says so, or `pkg` is not the one
+ * installed any more. */
+static BOOL BeingUpdated(const ClaudePackage *pkg, HRESULT failure)
+{
+    ClaudePackage now;
+    return failure == CLAUDE_BEING_UPDATED || !Claude_FindPackage(&now) || !Core_EqualsI(now.fullName, pkg->fullName);
+}
+
+/* Starts the profile's Claude, or reaches its window. During an update of
+ * Claude it fails with CLAUDE_BEING_UPDATED: worth another try a moment
+ * later. */
 HRESULT Claude_Launch(const ClaudePackage *pkg, const Profile *profile, const WCHAR *url,
                       DWORD *pid, BOOL *withIdentity)
 {
@@ -178,6 +201,9 @@ HRESULT Claude_Launch(const ClaudePackage *pkg, const Profile *profile, const WC
     hr = Activate(pkg->aumid, args, &started);
     if (SUCCEEDED(hr)) {
         if (withIdentity) *withIdentity = TRUE;
+    } else if (BeingUpdated(pkg, hr)) {
+        /* Its exe alone would start without package identity, and hold the update back. */
+        return CLAUDE_BEING_UPDATED;
     } else {
         Util_Log(L"activation of %s failed (0x%08lX); starting the exe directly", pkg->aumid, (unsigned long)hr);
         if (!Util_Spawn(pkg->exe, args, &started)) {
@@ -285,8 +311,9 @@ int Claude_TopmostProfile(const ProfileList *list)
 
 /* ------------------------------------------------------------- sign-ins */
 
-/* Claude writes a profile's logs to %LOCALAPPDATA%\<data folder name>\logs,
- * or to the package's LocalCache\Local when that folder did not exist yet. */
+/* Claude writes a profile's logs to %LOCALAPPDATA%\<folder>\logs (Main's stay
+ * there when its data moves), or to the package's LocalCache\Local when that
+ * folder did not exist yet. */
 typedef enum LogCopy { LOG_IN_LOCAL_APPDATA, LOG_IN_PACKAGE_CACHE, LOG_COPIES } LogCopy;
 #define LOG_TAIL_BYTES (256 * 1024)   /* the recent lines are at the end */
 
@@ -342,6 +369,24 @@ BOOL Claude_LastSignInStart(const ClaudePackage *pkg, const Profile *profile, UL
 {
     *ticks = LatestInLogs(pkg, profile, FindSignInStart, NULL);
     return *ticks != 0;
+}
+
+/* The profile's Claude shows its sign-in page: it writes at each sign-in and
+ * sign-out, for the size of its window, whether it is signed in. */
+BOOL Claude_IsSignedOut(const Profile *profile)
+{
+    WCHAR path[MAX_PATH];
+    const char *value;
+    size_t length;
+    DWORD bytes = 0;
+    char *json;
+    BOOL signedOut;
+    if (!profile->storageDir[0] || FAILED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\" CLAUDE_APP_SETTINGS, profile->storageDir)) ||
+        (json = Util_ReadFile(path, SESSION_ENTRY_MAX_BYTES, FALSE, &bytes)) == NULL)
+        return FALSE;
+    signedOut = Core_JsonMember(json, bytes, "windowSizeWasSignedIn", &value, &length) && length == 5 && memcmp(value, "false", 5) == 0;
+    HeapFree(GetProcessHeap(), 0, json);
+    return signedOut;
 }
 
 #define QUIT_RECENT_TICKS (5 * 60 * TICKS_PER_SECOND)

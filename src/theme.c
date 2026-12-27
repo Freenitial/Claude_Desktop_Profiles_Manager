@@ -122,7 +122,8 @@ static UINT ReadingFlagsAt(int language)
 typedef struct Palette {
     COLORREF color[THEME_COLORS];
     COLORREF button, buttonOff;           /* a dark push button's fill; a disabled one's frame */
-    COLORREF header, divider;             /* a dark list header's background and dividers */
+    COLORREF header;                      /* a dark list header's background */
+    COLORREF divider;                     /* the lines between a list's columns */
 } Palette;
 
 /* Dark: the colors of Explorer's dark theme. The three blues are those of a
@@ -143,8 +144,10 @@ static const Palette kDark = {
     RGB(0x33, 0x33, 0x33), RGB(0x40, 0x40, 0x40), RGB(0x19, 0x19, 0x19), RGB(0x63, 0x63, 0x63)
 };
 
-/* Light: the same from Explorer's light list view (Explorer::ListView). */
+/* Light: the same from Explorer's light list view (Explorer::ListView); the
+ * lines between columns are its header's (ItemsView::Header). */
 #define LIGHT_MUTED           RGB(0x6E, 0x6E, 0x6E)
+#define LIGHT_DIVIDER         RGB(0xE5, 0xE5, 0xE5)
 #define LIGHT_MAIN_BLUE       RGB(0xCC, 0xE8, 0xFF)
 #define LIGHT_PALE_BLUE       RGB(0xE5, 0xF3, 0xFF)
 
@@ -254,6 +257,7 @@ static void UpdatePalette(void)
         g_palette.color[THEME_PALE_BLUE] = g_highContrast ? GetSysColor(COLOR_WINDOW) : LIGHT_PALE_BLUE;
         /* A contrast theme's face and field can be the same color: its text color stays visible on the face. */
         g_palette.color[THEME_SEPARATOR] = GetSysColor(g_highContrast ? COLOR_BTNTEXT : COLOR_WINDOW);
+        g_palette.divider = LIGHT_DIVIDER;
         if (!g_highContrast) ReadRowColors(&g_palette, L"Explorer::ListView");
     }
     if (g_brush[0] && memcmp(&previous, &g_palette, sizeof g_palette) == 0) return;
@@ -955,9 +959,6 @@ BOOL Theme_CheckBoxSize(HWND control, SIZE *size)
     return TRUE;
 }
 
-/* What a check box adds to its caption's width: its glyph and the gap after
- * it, as Theme_CheckBoxSize measures them. */
-
 /* A dark check box: a themed one draws its caption in black, so the glyph
  * comes from the dark theme and the caption and focus rectangle from here. */
 static LRESULT CheckBoxCustomDraw(const NMCUSTOMDRAW *customDraw)
@@ -1081,7 +1082,8 @@ static BOOL VisibleTipCell(HWND control, RECT *cell, POINT point)
 #define FIRST_CELL_TEXT_INSET_DIPS 2   /* the first column's text, after the room its icon keeps */
 #define CELL_IMAGE_GAP_DIPS        2   /* between a cell's image and its text */
 #define HEADER_TEXT_INSET_DIPS     7   /* between a header item's edges and its title */
-#define TABLE_EDGE_PX              2   /* a column's last pixels: its divider, or the table's edge after the last one */
+#define TABLE_EDGE_PX              2   /* a column's last pixels, at every scale: its divider, or the table's edge after the last one */
+#define DIVIDER_FROM_EDGE_PX       1   /* the divider is the last one, as Windows' own header draws it */
 
 typedef struct TableCellGeometry {
     RECT label, icon;
@@ -1488,7 +1490,7 @@ static void PaintHeaderSide(HWND header, HDC dc, const RECT *bounds, int right, 
     CloseThemeData(theme);
 }
 
-/* The interior dividers' columns of pixels, found once for every row:
+/* The interior dividers' columns of pixels, found once for the whole table:
  * `local` when they fit, else a heap block the caller frees. */
 static int *TableDividers(HWND list, const TableGeometry *table, int *local, int localCount, int *count)
 {
@@ -1499,11 +1501,37 @@ static int *TableDividers(HWND list, const TableGeometry *table, int *local, int
     for (column = 0; column < columns; column++) {
         RECT bounds;
         if (column != table->lastColumn && TableColumnBounds(header, column, &bounds))
-            dividers[(*count)++] = table->origin + bounds.right - TABLE_EDGE_PX;
+            dividers[(*count)++] = table->origin + bounds.right - DIVIDER_FROM_EDGE_PX;
     }
     return dividers;
 }
 
+static void PaintDividers(HDC dc, const int *dividers, int count, int top, int bottom, COLORREF color)
+{
+    int i;
+    if (bottom <= top) return;
+    for (i = 0; i < count; i++) {
+        RECT line = { dividers[i], top, dividers[i] + 1, bottom };
+        FillSolid(dc, &line, color);
+    }
+}
+
+/* Under the rows, where Windows draws each divider with its own colors over
+ * the column's last two pixels: the rows' dividers go on instead. */
+static void PaintEmptyDividers(HDC dc, const int *dividers, int count, int top, int bottom)
+{
+    int i;
+    if (bottom <= top) return;
+    for (i = 0; i < count; i++) {
+        RECT native = { dividers[i] + DIVIDER_FROM_EDGE_PX - TABLE_EDGE_PX, top, dividers[i] + DIVIDER_FROM_EDGE_PX, bottom };
+        FillSolid(dc, &native, g_palette.color[THEME_FIELD]);
+    }
+    PaintDividers(dc, dividers, count, top, bottom, g_palette.divider);
+}
+
+/* What a row's own drawing leaves out: the dividers, one line from the header
+ * to the table's end (in a selected row, of its frame's color), and the
+ * table's edge. */
 static void PaintTableBody(HWND list, HDC dc)
 {
     TableGeometry table;
@@ -1511,14 +1539,18 @@ static void PaintTableBody(HWND list, HDC dc)
     BOOL focused = GetFocus() == list;
     BOOL contrastSelectionShown = (ListView_GetExtendedListViewStyle(list) & LVS_EX_FULLROWSELECT) &&
                                   (focused || (GetWindowLongW(list, GWL_STYLE) & LVS_SHOWSELALWAYS));
-    int count, i, start, end, height, local[32], *dividers, dividerCount = 0, d;
+    int count, i, start = 0, end = 0, height, rowsBottom, local[32], *dividers, dividerCount = 0;
     if (!TableBounds(list, &table)) return;
-    if (GetClipBox(dc, &paint) == ERROR) paint = table.client;   /* the rows this paint covers */
-    PaintTableSide(dc, table.right, max(paint.top, table.header.bottom), paint.bottom, g_palette.color[THEME_FIELD]);
+    if (GetClipBox(dc, &paint) == ERROR) paint = table.client;   /* what this paint covers */
+    paint.top = max(paint.top, table.header.bottom);
+    rowsBottom = table.header.bottom;
+    PaintTableSide(dc, table.right, paint.top, paint.bottom, g_palette.color[THEME_FIELD]);
     count = ListView_GetItemCount(list);
-    if (!count || !ListView_GetItemRect(list, 0, &first, LVIR_BOUNDS) || (height = first.bottom - first.top) <= 0) return;
-    start = max(0, (paint.top - first.top) / height);
-    end = min(count, (paint.bottom - first.top) / height + 1);
+    if (count && ListView_GetItemRect(list, 0, &first, LVIR_BOUNDS) && (height = first.bottom - first.top) > 0) {
+        start = max(0, (paint.top - first.top) / height);
+        end = min(count, (paint.bottom - first.top) / height + 1);
+        rowsBottom = first.top + count * height;
+    }
     dividers = TableDividers(list, &table, local, ARRAYSIZE(local), &dividerCount);
     for (i = start; i < end; i++) {
         BOOL selected;
@@ -1529,14 +1561,11 @@ static void PaintTableBody(HWND list, HDC dc)
                            GetSysColor(focused ? COLOR_HIGHLIGHT : COLOR_BTNFACE) : g_palette.color[THEME_FIELD]);
             continue;
         }
-        /* A row ends before the table's edge, as a column before its divider. */
+        /* A row ends before the table's edge. */
         PaintTableSide(dc, table.right, row.top, row.bottom, g_palette.color[THEME_FIELD]);
-        if (!selected && !g_dark) continue;
-        for (d = 0; d < dividerCount; d++) {
-            RECT divider = { dividers[d], row.top, dividers[d] + 1, row.bottom };
-            FillSolid(dc, &divider, selected ? g_palette.color[THEME_BRIGHT_BLUE] : g_palette.divider);
-        }
+        PaintDividers(dc, dividers, dividerCount, row.top, row.bottom, selected ? g_palette.color[THEME_BRIGHT_BLUE] : g_palette.divider);
     }
+    if (!g_highContrast) PaintEmptyDividers(dc, dividers, dividerCount, max(paint.top, rowsBottom), paint.bottom);
     if (dividers != local) HeapFree(GetProcessHeap(), 0, dividers);
 }
 
@@ -1713,7 +1742,7 @@ static LRESULT PaintDarkHeaderItem(const NMCUSTOMDRAW *customDraw)
     FillSolid(customDraw->hdc, &rc, g_palette.header);
     if ((int)customDraw->dwItemSpec != LastHeaderColumn(header)) {
         divider = rc;
-        divider.left = rc.right - TABLE_EDGE_PX;
+        divider.left = rc.right - DIVIDER_FROM_EDGE_PX;
         divider.right = divider.left + 1;
         FillSolid(customDraw->hdc, &divider, g_palette.divider);
     }
@@ -4693,12 +4722,12 @@ static void PlaceMainHeader(MainMoves *moves, const MainBudget *budget, const Ma
     int statusTop = budget->margin + TextLineOffset(status, NULL, budget->headerRow);
     if (GetWindowLongW(GetDlgItem(dialog, IDC_STATUS_ACTION), GWL_STYLE) & WS_VISIBLE)
         statusRight -= budget->statusActionWidth + gap;
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_SESSIONS), area->left, budget->margin, budget->sessionsWidth, budget->headerRow);
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_LANGUAGE), area->left + budget->sessionsWidth + gap, budget->margin, budget->languageWidth,
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_SESSIONS), area->left, budget->margin, budget->sessionsWidth, budget->headerRow);
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_LANGUAGE), area->left + budget->sessionsWidth + gap, budget->margin, budget->languageWidth,
                      budget->headerRow);
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_STATUS_ACTION), area->right - budget->statusActionWidth, budget->margin,
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_STATUS_ACTION), area->right - budget->statusActionWidth, budget->margin,
                      budget->statusActionWidth, budget->headerRow);
-    PlaceMainControl(moves,status, statusLeft, statusTop, statusRight - statusLeft, budget->margin + budget->headerRow - statusTop);
+    PlaceMainControl(moves, status, statusLeft, statusTop, statusRight - statusLeft, budget->margin + budget->headerRow - statusTop);
 }
 
 /* The profile list, its side bar of actions (Set as default and its note
@@ -4707,15 +4736,15 @@ static void PlaceProfilesView(MainMoves *moves, const MainBudget *budget, const 
 {
     HWND dialog = moves->dialog;
     int sidebarLeft = area->right - budget->sidebar, noteTop = area->bodyTop + budget->minimumBody - budget->noteHeight, i;
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_LIST), area->left, area->bodyTop, area->rowWidth - budget->sidebar - budget->sideGap,
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_LIST), area->left, area->bodyTop, area->rowWidth - budget->sidebar - budget->sideGap,
                      area->bodyHeight);
     for (i = 0; i < (int)MAIN_STACKED_ACTIONS; i++)
-        PlaceMainControl(moves,GetDlgItem(dialog, kMainActions[i].id), sidebarLeft,
+        PlaceMainControl(moves, GetDlgItem(dialog, kMainActions[i].id), sidebarLeft,
                          area->bodyTop + budget->headerHeight + i * (budget->buttonHeight + budget->gap), budget->sidebar, budget->buttonHeight);
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_NOTE), sidebarLeft, noteTop, budget->sidebar, budget->noteHeight);
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_DEFAULT), sidebarLeft,
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_NOTE), sidebarLeft, noteTop, budget->sidebar, budget->noteHeight);
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_DEFAULT), sidebarLeft,
                      noteTop - MulDiv(SIDEBAR_NOTE_GAP_DIPS, (int)budget->dpi, 96) - budget->buttonHeight, budget->sidebar, budget->buttonHeight);
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_SC_GROUP), area->left, area->bodyTop + area->bodyHeight + budget->sideGap, area->rowWidth,
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_SC_GROUP), area->left, area->bodyTop + area->bodyHeight + budget->sideGap, area->rowWidth,
                      budget->groupHeight);
 }
 
@@ -4747,7 +4776,7 @@ static void PlaceShortcuts(MainMoves *moves, const MainBudget *budget, const Mai
         } else if (column) {
             x += area->rowWidth - width[i];
         }
-        PlaceMainControl(moves,GetDlgItem(dialog, kMainShortcuts[i].id), x, area->shortcutsTop + row * (budget->buttonHeight + gap),
+        PlaceMainControl(moves, GetDlgItem(dialog, kMainShortcuts[i].id), x, area->shortcutsTop + row * (budget->buttonHeight + gap),
                          width[i], budget->buttonHeight);
     }
 }
@@ -4759,12 +4788,12 @@ static void PlaceMainFooter(MainMoves *moves, const MainBudget *budget, const Ma
     HWND dialog = moves->dialog, about = GetDlgItem(dialog, IDC_ABOUT);
     int gap = budget->gap, updateRoom = (GetWindowLongW(GetDlgItem(dialog, IDC_UPDATE), GWL_STYLE) & WS_VISIBLE) ? budget->updateWidth + gap : 0;
     int aboutTop = area->footerTop + TextLineOffset(about, NULL, budget->buttonHeight);
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_UNINSTALL), area->left, area->footerTop, budget->uninstallWidth, budget->buttonHeight);
-    PlaceMainControl(moves,GetDlgItem(dialog, IDCANCEL), area->right - budget->closeWidth, area->footerTop, budget->closeWidth,
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_UNINSTALL), area->left, area->footerTop, budget->uninstallWidth, budget->buttonHeight);
+    PlaceMainControl(moves, GetDlgItem(dialog, IDCANCEL), area->right - budget->closeWidth, area->footerTop, budget->closeWidth,
                      budget->buttonHeight);
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_UPDATE), area->right - budget->closeWidth - gap - budget->updateWidth, area->footerTop,
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_UPDATE), area->right - budget->closeWidth - gap - budget->updateWidth, area->footerTop,
                      budget->updateWidth, budget->buttonHeight);
-    PlaceMainControl(moves,about, area->left + budget->uninstallWidth + gap, aboutTop,
+    PlaceMainControl(moves, about, area->left + budget->uninstallWidth + gap, aboutTop,
                      area->rowWidth - budget->uninstallWidth - budget->closeWidth - updateRoom - 2 * gap,
                      area->footerTop + budget->footerHeight - aboutTop);
 }
@@ -4780,12 +4809,12 @@ static void PlaceSessionsView(MainMoves *moves, const MainBudget *budget, const 
     int treeLeft = area->left + budget->profilesPane + gap, treeRight = detailsLeft - gap;
     int archivedRight = treeRight - MulDiv(ARCHIVED_INSET_DIPS, (int)budget->dpi, 96);
     int archivedWidth = Theme_CheckBoxSize(archived, &ideal) && ideal.cx > 0 ? ideal.cx : budget->archivedWidth;
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_S_PROFILES), area->left, area->bodyTop, budget->profilesPane, bottom - area->bodyTop);
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_S_DETAILS), detailsLeft, area->bodyTop, budget->detailsPane, bottom - area->bodyTop);
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_S_SEARCH), treeLeft, area->bodyTop, archivedRight - archivedWidth - gap - treeLeft,
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_S_PROFILES), area->left, area->bodyTop, budget->profilesPane, bottom - area->bodyTop);
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_S_DETAILS), detailsLeft, area->bodyTop, budget->detailsPane, bottom - area->bodyTop);
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_S_SEARCH), treeLeft, area->bodyTop, archivedRight - archivedWidth - gap - treeLeft,
                      budget->headerRow);
-    PlaceMainControl(moves,archived, archivedRight - archivedWidth, area->bodyTop, archivedWidth, budget->headerRow);
-    PlaceMainControl(moves,GetDlgItem(dialog, IDC_S_TREE), treeLeft, area->bodyTop + budget->headerRow + gap, treeRight - treeLeft,
+    PlaceMainControl(moves, archived, archivedRight - archivedWidth, area->bodyTop, archivedWidth, budget->headerRow);
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_S_TREE), treeLeft, area->bodyTop + budget->headerRow + gap, treeRight - treeLeft,
                      bottom - area->bodyTop - budget->headerRow - gap);
 }
 

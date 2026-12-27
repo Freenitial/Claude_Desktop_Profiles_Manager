@@ -32,8 +32,10 @@
 #define TOMBSTONE_PREFIX      L"deleted_"   /* Claude's mark of a session deleted from a profile */
 #define STAGING_DIR           L"imported-staging"   /* beside the entries: a transcript Claude takes in, before it is filed */
 #define CLAUDE_CODE_TEMP_DIR  L"claude"     /* in the temporary folder: Claude Code's, a folder per project, one per session in it */
+#define SHORT_TEMP_DIR        L"s"          /* ...and there, one per session under its short name (Core_ShortTempName) */
 #define UNIX_EPOCH_TICKS      116444736000000000ULL   /* 1970-01-01 as a FILETIME */
 #define TICKS_PER_MILLISECOND (TICKS_PER_SECOND / 1000)
+#define UNIX_TIME_BYTES       (sizeof "18446744073709551615")
 #define JSON_MEMBER_SYNTAX    4             /* an added member besides its key and value: the comma, two quotes, the colon */
 #define GUID_TEXT_CCH         39            /* {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx} */
 #define SCRATCH_NAME_CCH      32            /* scratch-yyyy-mm-dd-xxxxxx */
@@ -112,8 +114,13 @@ static BOOL SaveFile(const WCHAR *path, const char *data, size_t length, const P
     return ok;
 }
 
-/* Sets members of an entry file (`raws` are JSON values). */
-static BOOL SetMembers(const Profile *profile, const WCHAR *file, const char *const *keys, const char *const *raws, int count)
+typedef struct MemberEdit {
+    const char *key, *raw;   /* the member and its new JSON value */
+    BOOL        onlyIfThere;
+} MemberEdit;
+
+/* Sets members of an entry file. */
+static BOOL SetMembers(const Profile *profile, const WCHAR *file, const MemberEdit *members, int count)
 {
     DWORD length = 0;
     char *json = Util_ReadFile(file, SESSION_ENTRY_MAX_BYTES, FALSE, &length), *current = NULL, *next = NULL;
@@ -121,7 +128,7 @@ static BOOL SetMembers(const Profile *profile, const WCHAR *file, const char *co
     BOOL ok = json != NULL;
     int i;
     if (!ok) Util_Log(L"could not read %s whole", file);   /* missing, empty, too big or still written */
-    for (i = 0; i < count; i++) capacity += strlen(keys[i]) + strlen(raws[i]) + JSON_MEMBER_SYNTAX;
+    for (i = 0; i < count; i++) capacity += strlen(members[i].key) + strlen(members[i].raw) + JSON_MEMBER_SYNTAX;
     if (ok) {
         current = (char *)HeapAlloc(GetProcessHeap(), 0, capacity);
         next = (char *)HeapAlloc(GetProcessHeap(), 0, capacity);
@@ -129,8 +136,11 @@ static BOOL SetMembers(const Profile *profile, const WCHAR *file, const char *co
     }
     if (ok) memcpy(current, json, length);
     for (i = 0; ok && i < count; i++) {
+        const char *there;
+        size_t thereLength;
         char *swap;
-        ok = Core_JsonSetMember(current, used, keys[i], raws[i], next, capacity, &used);
+        if (members[i].onlyIfThere && !Core_JsonMember(current, used, members[i].key, &there, &thereLength)) continue;
+        ok = Core_JsonSetMember(current, used, members[i].key, members[i].raw, next, capacity, &used);
         swap = current;
         current = next;
         next = swap;
@@ -142,22 +152,32 @@ static BOOL SetMembers(const Profile *profile, const WCHAR *file, const char *co
     return ok;
 }
 
+/* Now, in ms since 1970, as Claude writes times. */
+static void WriteUnixTime(char *out, size_t cb)
+{
+    FILETIME time;
+    GetSystemTimeAsFileTime(&time);
+    StringCchPrintfA(out, cb, "%I64u", ((((ULONGLONG)time.dwHighDateTime << 32) | time.dwLowDateTime) - UNIX_EPOCH_TICKS) / TICKS_PER_MILLISECOND);
+}
+
 /* A title or a star set in one entry file of closed profile `profile`. */
 static BOOL SetInEntry(const Profile *profile, const WCHAR *file, const PendingEdit *edit)
 {
     char title[SESSION_TITLE_CCH * 6 + 3];   /* every character escaped as \u00XX, and the quotes */
-    const char *keys[2], *raws[2];
+    char now[UNIX_TIME_BYTES];
     if (edit->op == PENDING_TITLE) {
+        /* A title someone chose, now: Claude replaces it neither by one of
+         * its own nor by an older one given in a terminal. */
+        const MemberEdit members[] = { { "title", title, FALSE }, { "titleSource", "\"user\"", FALSE }, { "titleSetAtMs", now, TRUE } };
         if (!edit->value[0] || !Core_JsonQuote(edit->value, title, sizeof title)) return FALSE;
-        keys[0] = "title";
-        raws[0] = title;
-        keys[1] = "titleSource";   /* a title someone chose: Claude does not replace it */
-        raws[1] = "\"user\"";
-        return SetMembers(profile, file, keys, raws, 2);
+        WriteUnixTime(now, sizeof now);
+        return SetMembers(profile, file, members, ARRAYSIZE(members));
+    } else {
+        /* Without its server copy's id, Claude does not take the star of
+         * that copy instead (a session under Remote Control has one). */
+        const MemberEdit members[] = { { "isStarred", edit->value[0] == L'1' ? "true" : "false", FALSE }, { "pinCopyId", "null", TRUE } };
+        return SetMembers(profile, file, members, ARRAYSIZE(members));
     }
-    keys[0] = "isStarred";
-    raws[0] = edit->value[0] == L'1' ? "true" : "false";
-    return SetMembers(profile, file, keys, raws, 1);
 }
 
 /* A title or a star set in every entry of the session at row `row` of
@@ -192,8 +212,7 @@ static void MarkDeleted(const SessionSet *set, int row, int profile)
     const SessionRow *session = &set->rows[row];
     const WCHAR **transcripts, **ids;
     WCHAR dir[LONG_PATH_CCH], *slash;
-    char now[sizeof "18446744073709551615"];
-    FILETIME time;
+    char now[UNIX_TIME_BYTES];
     int entry, transcriptCount, entryCount = 0, count = 0, i, seen;
     if (session->entry[profile] < 0 || FAILED(StringCchCopyW(dir, ARRAYSIZE(dir), set->entries[session->entry[profile]].file)) ||
         (slash = wcsrchr(dir, L'\\')) == NULL || (transcripts = SessionStore_TranscriptIds(set, row, &transcriptCount)) == NULL)
@@ -206,9 +225,7 @@ static void MarkDeleted(const SessionSet *set, int row, int profile)
     }
     for (entry = session->entry[profile]; entry >= 0; entry = set->entries[entry].duplicate) ids[count++] = SessionStore_OwnId(&set->entries[entry]);
     for (i = 0; i < transcriptCount; i++) ids[count++] = transcripts[i];
-    GetSystemTimeAsFileTime(&time);
-    StringCchPrintfA(now, sizeof now, "%I64u",
-                     ((((ULONGLONG)time.dwHighDateTime << 32) | time.dwLowDateTime) - UNIX_EPOCH_TICKS) / TICKS_PER_MILLISECOND);
+    WriteUnixTime(now, sizeof now);
     for (i = 0; i < count; i++) {
         for (seen = 0; seen < i && !Core_EqualsI(ids[seen], ids[i]); seen++) {}
         if (seen == i && Core_IsUuid(ids[i]) && !SessionStore_ClaimedByOther(set, row, profile, ids[i])) WriteTombstone(dir, ids[i], now);
@@ -993,24 +1010,28 @@ static BOOL ClaudeCodeTempDir(WCHAR *out, size_t cch)
     return SUCCEEDED(StringCchPrintfW(out, cch, L"%s\\" CLAUDE_CODE_TEMP_DIR, full));
 }
 
-/* Claude Code's temporary folder of each of `ids` (<temp>\claude\<project>\<id>),
- * as Claude's delete removes it. One too long for the Recycle Bin is left
- * to Claude Code, which clears its temporary folder itself. */
+/* Claude Code's temporary folders of each of `ids` (<temp>\claude\<project>\<id>
+ * and <temp>\claude\s\<short name>), as Claude's delete removes them. One too
+ * long for the Recycle Bin is left to Claude Code, which clears its
+ * temporary folder itself. */
 static BOOL AddTemporaryFolders(WCHAR (**paths)[LONG_PATH_CCH], int *count, int *capacity, const WCHAR *const *ids, int idCount,
                                 WCHAR *failed, DWORD *code)
 {
-    WCHAR root[MAX_PATH], project[LONG_PATH_CCH], folder[LONG_PATH_CCH];
+    WCHAR root[MAX_PATH], project[LONG_PATH_CCH], folder[LONG_PATH_CCH], shortName[SESSION_ID_CCH];
     WIN32_FIND_DATAW found;
     HANDLE find;
     int i;
     if (!ClaudeCodeTempDir(root, ARRAYSIZE(root)) || (find = Util_FindFiles(root, L"*", &found, TRUE)) == INVALID_HANDLE_VALUE)
         return TRUE;
     do {
+        BOOL shortNames = Core_EqualsI(found.cFileName, SHORT_TEMP_DIR);
         if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || found.cFileName[0] == L'.' ||
             FAILED(StringCchPrintfW(project, ARRAYSIZE(project), L"%s\\%s", root, found.cFileName)))
             continue;
         for (i = 0; i < idCount; i++) {
-            if (FAILED(StringCchPrintfW(folder, ARRAYSIZE(folder), L"%s\\%s", project, ids[i]))) continue;
+            if ((shortNames && !Core_ShortTempName(ids[i], shortName, ARRAYSIZE(shortName))) ||
+                FAILED(StringCchPrintfW(folder, ARRAYSIZE(folder), L"%s\\%s", project, shortNames ? shortName : ids[i])))
+                continue;
             if (!Util_FitsRecycleBin(folder)) {
                 if (!PathMissing(folder)) Util_Log(L"%s left to Claude Code: its path is too long for the Recycle Bin", folder);
                 continue;
@@ -1055,17 +1076,22 @@ static BOOL AddStagedTranscript(WCHAR (**paths)[LONG_PATH_CCH], int *count, int 
 BOOL SessionEdit_RemovesWorkingFolder(const SessionSet *set, int row, WCHAR *physical, size_t cch)
 {
     const SessionRow *session = &set->rows[row];
-    WCHAR area[MAX_PATH], *slash;
+    WCHAR area[MAX_PATH], folder[MAX_PATH], *slash;
     int owner, r;
     if (!set->groups || session->group < 0 || session->group >= set->groupCount ||
         (owner = set->groups[session->group].scratchOf) < 0 || !set->source[owner].scratchDir[0] ||
-        FAILED(StringCchCopyW(area, ARRAYSIZE(area), session->cwd)) || (slash = wcsrchr(area, L'\\')) == NULL)
+        !SessionStore_WorkingDir(set, set->source[owner].scratchDir, area, ARRAYSIZE(area)) ||
+        !SessionStore_WorkingDir(set, session->cwd, physical, cch) || FAILED(StringCchCopyW(folder, ARRAYSIZE(folder), physical)) ||
+        (slash = wcsrchr(folder, L'\\')) == NULL)
         return FALSE;
     *slash = 0;
-    if (!Core_PathEquals(area, set->source[owner].scratchDir)) return FALSE;
+    if (!Core_PathEquals(folder, area)) return FALSE;
+    /* Compared where they are on disk: a session of before Main's data moved names it elsewhere. */
     for (r = 0; r < set->rowCount; r++)
-        if (r != row && Core_PathUnder(set->rows[r].cwd, session->cwd)) return FALSE;
-    return SessionStore_WorkingDir(set, session->cwd, physical, cch) && Util_DirExists(physical);
+        if (r != row && set->rows[r].cwd[0] && SessionStore_WorkingDir(set, set->rows[r].cwd, folder, ARRAYSIZE(folder)) &&
+            Core_PathUnder(folder, physical))
+            return FALSE;
+    return Util_DirExists(physical);
 }
 
 /* The complete removal, listed before any file moves: the session's entries

@@ -2,6 +2,7 @@
  * Pure helpers: no registry, no files, no UI, each covered by tests/test_core.c.
  */
 #include "app.h"
+#include <wincrypt.h>
 #include <math.h>
 #include <string.h>
 #include <wchar.h>
@@ -248,20 +249,56 @@ BOOL Core_SanitizeUrl(const WCHAR *in, WCHAR *out, size_t cch)
     return TRUE;
 }
 
-/* Looks at the link's path only: words in the query or fragment (a chat
- * prompt, say) never make a link a sign-in. */
-BOOL Core_IsSignInUrl(const WCHAR *url)
+/* What a link is for, by its path only: words in the query or fragment (a
+ * chat prompt, say) never make it a sign-in. The return of a connector's
+ * sign-in (mcp-auth-callback) is a page like any other: no window says that
+ * it opened the browser for one. */
+LinkKind Core_LinkKind(const WCHAR *url)
 {
-    static const WCHAR *const markers[] = { L"login", L"auth", L"magic-link", L"sso", L"callback" };
+    static const WCHAR *const markers[] = { L"login", L"auth", L"sso", L"callback" };
     WCHAR path[URL_CCH];
     size_t i;
-    if (!url) return FALSE;
+    if (!url) return LINK_PAGE;
     (void)StringCchCopyNW(path, ARRAYSIZE(path), url, wcscspn(url, L"?#"));   /* truncates if longer */
+    if (Core_ContainsI(path, L"mcp-auth-callback")) return LINK_PAGE;
+    if (Core_ContainsI(path, L"magic-link")) return LINK_EMAILED_SIGN_IN;
     for (i = 0; i < ARRAYSIZE(markers); i++)
-        if (Core_ContainsI(path, markers[i])) return TRUE;
+        if (Core_ContainsI(path, markers[i])) return LINK_BROWSER_SIGN_IN;
+    return LINK_PAGE;
+}
+
+/* `text` starts with a session's own id, local_ then letters, digits and
+ * dashes, up to the end of its part of a link. */
+static BOOL TakeSessionId(const WCHAR *text, WCHAR *id, size_t cch)
+{
+    const size_t prefix = wcslen(LOCAL_ID_PREFIX);
+    size_t length = prefix;
+    if (wcsncmp(text, LOCAL_ID_PREFIX, prefix) != 0) return FALSE;
+    while ((text[length] >= L'0' && text[length] <= L'9') || (text[length] >= L'a' && text[length] <= L'z') ||
+           (text[length] >= L'A' && text[length] <= L'Z') || text[length] == L'-')
+        length++;
+    return length > prefix && (!text[length] || wcschr(L"/?&#", text[length])) && SUCCEEDED(StringCchCopyNW(id, cch, text, length));
+}
+
+/* The session of this PC a link names, in its path
+ * (claude://claude.ai/epitaxy/local_...) or as its session parameter
+ * (claude://code/continue?session=local_...). */
+BOOL Core_LinkSession(const WCHAR *url, WCHAR *id, size_t cch)
+{
+    static const WCHAR parameter[] = L"session=";
+    const WCHAR *p, *pathEnd;
+    if (!url) return FALSE;
+    pathEnd = url + wcscspn(url, L"?#");
+    for (p = wcschr(url, L'/'); p && p < pathEnd; p = wcschr(p + 1, L'/'))
+        if (TakeSessionId(p + 1, id, cch)) return TRUE;
+    for (p = pathEnd; *p == L'?' || *p == L'&'; p += 1 + wcscspn(p + 1, L"&#"))
+        if (wcsncmp(p + 1, parameter, ARRAYSIZE(parameter) - 1) == 0 && TakeSessionId(p + ARRAYSIZE(parameter), id, cch)) return TRUE;
     return FALSE;
 }
 
+/* Claude's arguments. A link comes last, after "--", as when Windows opens
+ * one: Claude does not start when an argument follows a link without it, and
+ * other programs add some. */
 BOOL Core_BuildLaunchArgs(const WCHAR *dataDir, const WCHAR *url, WCHAR *out, size_t cch)
 {
     if (!out || cch == 0) return FALSE;
@@ -275,7 +312,7 @@ BOOL Core_BuildLaunchArgs(const WCHAR *dataDir, const WCHAR *url, WCHAR *out, si
         /* Only a claude: link, never a switch, and nothing that can end the quotes. */
         if (!EqualsI(url, (int)min(wcslen(url), 7), L"claude:", 7) || wcspbrk(url, L"\"\\")) return FALSE;
         if (out[0] && FAILED(StringCchCatW(out, cch, L" "))) return FALSE;
-        if (FAILED(StringCchCatW(out, cch, L"\""))) return FALSE;
+        if (FAILED(StringCchCatW(out, cch, L"-- \""))) return FALSE;
         if (FAILED(StringCchCatW(out, cch, url))) return FALSE;
         if (FAILED(StringCchCatW(out, cch, L"\""))) return FALSE;
     }
@@ -367,7 +404,7 @@ BOOL Core_LatestSignInStart(const char *text, size_t len, SYSTEMTIME *latest)
  * update, Claude's updater logs "beforeQuitForUpdate handler fired" and
  * Windows, closing every Claude to replace the package, "Windows session
  * ending (close-app) - quitting the app": that line ends the log of each
- * window. A quit from the window or the tray logs "Quitting app...",
+ * window. A quit from the window or the tray logs "Quitting app on...",
  * "beforeQuit:" and "willQuit:" lines, a Windows shutdown "Windows session
  * ending (shutdown)". A crash logs none: the line found is then an older
  * run's, which the caller tells by its time. */
@@ -503,12 +540,12 @@ BOOL Core_NamesClaudePackage(const WCHAR *text)
     return FALSE;
 }
 
-BOOL Core_LinkOpensProfile(const LinkInfo *link, const WCHAR *folder, const WCHAR *dataDir, BOOL isStock)
+BOOL Core_LinkOpensProfile(const LinkInfo *link, const Profile *profile)
 {
     if (!link) return FALSE;
-    if (Core_IsOurExe(link->target)) return Core_ArgsSelectProfile(link->args, folder);
-    if (Core_ArgsReferenceDir(link->args, dataDir)) return TRUE;
-    if (isStock) {
+    if (Core_IsOurExe(link->target)) return Core_ArgsSelectProfile(link->args, profile->folder);
+    if (Core_ArgsReferenceDir(link->args, profile->dataDir) || Core_ArgsReferenceDir(link->args, profile->movedFrom)) return TRUE;
+    if (profile->isStock) {
         if (Core_EndsWithI(link->target, L"\\app\\Claude.exe") && !Core_ContainsI(link->args, L"--user-data-dir"))
             return TRUE;
         if (!link->target[0] && Core_EndsWithI(link->parsing, L"!Claude") && Core_NamesClaudePackage(link->parsing))
@@ -537,24 +574,46 @@ BOOL Core_PackageCachePath(const WCHAR *localAppData, const WCHAR *family, const
     return SUCCEEDED(StringCchPrintfW(out, cch, L"%s\\Packages\\%s\\LocalCache\\%s\\%s", localAppData, family, area, name));
 }
 
+/* The profile's data folder as Claude names it, now or before it moved, that
+ * `path` is in; NULL for a path elsewhere. */
+static const WCHAR *DataDirOf(const Profile *p, const WCHAR *path)
+{
+    if (Core_PathUnder(path, p->dataDir)) return p->dataDir;
+    return p->movedFrom[0] && Core_PathUnder(path, p->movedFrom) ? p->movedFrom : NULL;
+}
+
+BOOL Core_InProfile(const Profile *p, const WCHAR *path)
+{
+    return path && DataDirOf(p, path) != NULL;
+}
+
+/* `path` is in the profile's "no folder" area, where the sessions without a
+ * project folder work. */
+BOOL Core_InScratchArea(const Profile *p, const WCHAR *path)
+{
+    const WCHAR *dataDir = DataDirOf(p, path);
+    const WCHAR *inside = dataDir ? path + Core_TrimmedPathLength(dataDir) : L"";
+    return *inside && Core_PathUnder(inside + 1, SCRATCH_DIR);
+}
+
 /* Stored working directories use the profile's logical path. File access
  * outside its package uses the same suffix below the resolved storage. */
 BOOL Core_ProfileFilePath(const Profile *p, const WCHAR *path, WCHAR *out, size_t cch)
 {
     WCHAR resolved[MAX_PATH];
-    const WCHAR *result = path;
+    const WCHAR *result = path, *dataDir;
     size_t logical, physical;
     if (!out || !cch) return FALSE;
     if (!p || !path || !*path) {
         out[0] = 0;
         return FALSE;
     }
-    if (Core_PathUnder(path, p->dataDir)) {
+    if ((dataDir = DataDirOf(p, path)) != NULL) {
         if (!p->storageDir[0]) {
             out[0] = 0;
             return FALSE;
         }
-        logical = Core_TrimmedPathLength(p->dataDir);
+        logical = Core_TrimmedPathLength(dataDir);
         physical = Core_TrimmedPathLength(p->storageDir);
         if (FAILED(StringCchPrintfW(resolved, ARRAYSIZE(resolved), L"%.*s%s",
                                     (int)physical, p->storageDir, path + logical))) {
@@ -967,7 +1026,21 @@ BOOL Core_ScratchDirFor(const WCHAR *dataDir, const WCHAR *entriesDir, WCHAR *ou
     if (!organization || organization == entriesDir || !organization[1]) return FALSE;
     for (account = organization - 1; account > entriesDir && *account != L'\\'; account--) {}
     if (*account != L'\\' || account + 1 == organization) return FALSE;
-    return SUCCEEDED(StringCchPrintfW(out, cch, L"%s\\scratch-workspaces%s", dataDir, account));
+    return SUCCEEDED(StringCchPrintfW(out, cch, L"%s\\" SCRATCH_DIR L"%s", dataDir, account));
+}
+
+/* The short name Claude Code gives a session's temporary folder: the first
+ * eight bytes of its id's SHA-256, as a number, in its last twelve digits. */
+BOOL Core_ShortTempName(const WCHAR *sessionId, WCHAR *out, size_t cch)
+{
+    BYTE id[SESSION_ID_CCH], hash[32];
+    DWORD hashBytes = sizeof hash, n;
+    ULONGLONG number = 0;
+    if (!Core_IsUuid(sessionId)) return FALSE;
+    for (n = 0; sessionId[n]; n++) id[n] = (BYTE)(sessionId[n] >= L'A' && sessionId[n] <= L'F' ? sessionId[n] - L'A' + L'a' : sessionId[n]);
+    if (!CryptHashCertificate2(L"SHA256", 0, NULL, id, n, hash, &hashBytes) || hashBytes != sizeof hash) return FALSE;
+    for (n = 0; n < 8; n++) number = (number << 8) | hash[n];
+    return SUCCEEDED(StringCchPrintfW(out, cch, L"%012I64u", number % 1000000000000ULL));
 }
 
 /* Copies `in` to `out` with every `swaps[i].from` replaced by its `to`, the

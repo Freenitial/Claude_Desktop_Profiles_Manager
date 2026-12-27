@@ -14,6 +14,7 @@
 #include <io.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define MAX_PATTERN_BYTES  512                     /* a fact's text as looked for, UTF-16 included */
@@ -25,10 +26,6 @@
 /* What a chunk keeps of the one before: a fact cut by the chunk's end, its nearby text on either side. */
 #define SCAN_OVERLAP_BYTES (2u * NEARBY_BYTES + MAX_MATCH_BYTES)
 #define LINE_CCH           1024
-
-/* The text of a macro's value: "200" for CORE_PROJECT_NAME_MAX. */
-#define TEXT_OF(value)     #value
-#define VALUE_TEXT(macro)  TEXT_OF(macro)
 
 typedef struct Fact {
     const char *what;      /* the fact, as the documentation states it */
@@ -261,51 +258,121 @@ static void CheckLockFiles(const ClaudePackage *pkg)
     if (!running) wprintf(L"  skip  lockfile checks: no profile's Claude is running\n");
 }
 
-/* Claude Code binaries under the profile folders of one Roaming root. */
-static BOOL FindClaudeCodeIn(const WCHAR *root, FILETIME *best, WCHAR *out, size_t cch)
+/* What each running Claude Code says of itself in ~/.claude/sessions\<pid>.json,
+ * compared with its process and with where its transcript is: what its binary
+ * does, now that it holds no source to read. */
+static void CheckRunningSessions(void)
 {
-    WCHAR search[MAX_PATH], dir[MAX_PATH];
-    WIN32_FIND_DATAW profileFolder, versionFolder;
-    HANDLE profiles, versions;
-    BOOL found = FALSE;
-    if (FAILED(StringCchPrintfW(search, ARRAYSIZE(search), L"%s\\Claude*", root))) return FALSE;
-    profiles = FindFirstFileExW(search, FindExInfoBasic, &profileFolder, FindExSearchLimitToDirectories, NULL, 0);
-    if (profiles == INVALID_HANDLE_VALUE) return FALSE;
-    do {
-        if (!(profileFolder.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (FAILED(StringCchPrintfW(dir, ARRAYSIZE(dir), L"%s\\%s\\claude-code\\*", root, profileFolder.cFileName))) continue;
-        versions = FindFirstFileExW(dir, FindExInfoBasic, &versionFolder, FindExSearchLimitToDirectories, NULL, 0);
-        if (versions == INVALID_HANDLE_VALUE) continue;
+    WCHAR dir[MAX_PATH], projects[MAX_PATH], path[LONG_PATH_CCH], cwd[MAX_PATH], id[SESSION_ID_CCH], project[MAX_PATH], start[32];
+    WIN32_FIND_DATAW record;
+    HANDLE find;
+    int running = 0, recorded = 0, transcripts = 0, filed = 0;
+    if (!SessionStore_ClaudeCodePath(L"sessions", dir, ARRAYSIZE(dir)) || !SessionStore_ClaudeCodePath(L"projects", projects, ARRAYSIZE(projects)) ||
+        FAILED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\*.json", dir)))
+        return;
+    find = FindFirstFileExW(path, FindExInfoBasic, &record, FindExSearchNameMatch, NULL, 0);
+    if (find != INVALID_HANDLE_VALUE) {
         do {
-            WCHAR exe[MAX_PATH];
-            if (!(versionFolder.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || versionFolder.cFileName[0] == L'.') continue;
-            if (FAILED(StringCchPrintfW(exe, ARRAYSIZE(exe), L"%s\\%s\\claude-code\\%s\\claude.exe", root, profileFolder.cFileName,
-                                        versionFolder.cFileName)) ||
-                !Util_FileExists(exe) || CompareFileTime(&versionFolder.ftLastWriteTime, best) <= 0)
+            const DWORD pid = wcstoul(record.cFileName, NULL, 10);
+            HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
+            FILETIME created, exited, kernel, user;
+            DWORD length;
+            char *json;
+            const char *value;
+            size_t valueLength;
+            BOOL alive;
+            if (!process) continue;
+            alive = GetProcessTimes(process, &created, &exited, &kernel, &user);
+            CloseHandle(process);
+            if (!alive || FAILED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\%s", dir, record.cFileName)) ||
+                (json = Util_ReadFile(path, 256 * 1024, FALSE, &length)) == NULL)
+                continue;
+            running++;
+            if (Core_JsonMember(json, length, "sessionId", &value, &valueLength) && Core_JsonString(value, valueLength, id, ARRAYSIZE(id)) &&
+                Core_JsonMember(json, length, "procStart", &value, &valueLength) && Core_JsonString(value, valueLength, start, ARRAYSIZE(start)) &&
+                _wcstoui64(start, NULL, 10) == (((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime))
+                recorded++;
+            else id[0] = 0;
+            /* A session has a transcript from its first message on; one taken up from another folder keeps the one it has there. */
+            if (id[0] && Core_JsonMember(json, length, "cwd", &value, &valueLength) && Core_JsonString(value, valueLength, cwd, ARRAYSIZE(cwd)) &&
+                Core_ProjectDirName(cwd, project, ARRAYSIZE(project)) &&
+                SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\%s\\%s.jsonl", projects, project, id))) {
+                transcripts++;
+                filed += Util_FileExists(path);
+            }
+            HeapFree(GetProcessHeap(), 0, json);
+        } while (FindNextFileW(find, &record));
+        FindClose(find);
+    }
+    if (!running) {
+        wprintf(L"  skip  running sessions checks: no Claude Code is running\n");
+        return;
+    }
+    ReportCheck(recorded > 0, L"a running Claude Code records its session and its process start time (procStart) in ~/.claude/sessions",
+                L"none of the %d records of a live process has them", running);
+    if (transcripts)
+        ReportCheck(filed > 0, L"... and keeps its transcript in projects\\<its folder's path, every character but a-z A-Z 0-9 as '-'>",
+                    L"none of the %d running sessions has its transcript there", transcripts);
+}
+
+/* The latest Claude Code in a profile's data folder: claude-code\<version>\claude.exe,
+ * or one folder deeper, named after its contents. */
+static BOOL FindClaudeCodeIn(const WCHAR *dataDir, FILETIME *best, WCHAR *out, size_t cch)
+{
+    WCHAR code[MAX_PATH], version[MAX_PATH], exe[MAX_PATH];
+    WIN32_FIND_DATAW versionFolder, build;
+    HANDLE versions, builds;
+    BOOL found = FALSE;
+    if (FAILED(StringCchPrintfW(code, ARRAYSIZE(code), L"%s\\claude-code", dataDir))) return FALSE;
+    versions = Util_FindFiles(code, L"*", &versionFolder, TRUE);
+    if (versions == INVALID_HANDLE_VALUE) return FALSE;
+    do {
+        if (!(versionFolder.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || versionFolder.cFileName[0] == L'.' ||
+            CompareFileTime(&versionFolder.ftLastWriteTime, best) <= 0 ||
+            FAILED(StringCchPrintfW(version, ARRAYSIZE(version), L"%s\\%s", code, versionFolder.cFileName)))
+            continue;
+        builds = Util_FindFiles(version, L"*", &build, TRUE);
+        if (builds == INVALID_HANDLE_VALUE) continue;
+        do {
+            const BOOL direct = wcscmp(build.cFileName, L".") == 0;
+            if (!(build.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (build.cFileName[0] == L'.' && !direct) ||
+                FAILED(direct ? StringCchPrintfW(exe, ARRAYSIZE(exe), L"%s\\claude.exe", version)
+                              : StringCchPrintfW(exe, ARRAYSIZE(exe), L"%s\\%s\\claude.exe", version, build.cFileName)) ||
+                !Util_FileExists(exe))
                 continue;
             *best = versionFolder.ftLastWriteTime;
-            StringCchCopyW(out, cch, exe);
-            found = TRUE;
-        } while (FindNextFileW(versions, &versionFolder));
-        FindClose(versions);
-    } while (FindNextFileW(profiles, &profileFolder));
-    FindClose(profiles);
+            found = SUCCEEDED(StringCchCopyW(out, cch, exe));
+        } while (FindNextFileW(builds, &build));
+        FindClose(builds);
+    } while (FindNextFileW(versions, &versionFolder));
+    FindClose(versions);
     return found;
 }
 
-/* The Claude Code that Claude Desktop installed last, including a profile
- * stored in its package's LocalCache. Discovery only reads these folders. */
+/* The Claude Code that Claude Desktop installed last, in any profile. */
 static BOOL FindClaudeCode(const ClaudePackage *pkg, WCHAR *out, size_t cch)
 {
-    WCHAR roaming[MAX_PATH], local[MAX_PATH];
+    WCHAR roaming[MAX_PATH], local[MAX_PATH], dataDir[MAX_PATH];
+    WIN32_FIND_DATAW folder;
+    HANDLE folders;
+    Profile stock;
     FILETIME best = { 0, 0 };
     BOOL found = FALSE;
-    if (Util_AppData(roaming, ARRAYSIZE(roaming)))
-        found = FindClaudeCodeIn(roaming, &best, out, cch);
-    if (pkg->found && Util_LocalAppData(local, ARRAYSIZE(local)) &&
-        SUCCEEDED(StringCchPrintfW(roaming, ARRAYSIZE(roaming), L"%s\\Packages\\%s\\LocalCache\\Roaming", local, pkg->family)) &&
-        FindClaudeCodeIn(roaming, &best, out, cch))
-        found = TRUE;
+    if (!Util_AppData(roaming, ARRAYSIZE(roaming)) || !Util_LocalAppData(local, ARRAYSIZE(local))) return FALSE;
+    ZeroMemory(&stock, sizeof stock);
+    stock.isStock = TRUE;
+    if (SUCCEEDED(StringCchPrintfW(stock.dataDir, ARRAYSIZE(stock.dataDir), L"%s\\" STOCK_FOLDER, roaming)) &&
+        Profiles_ResolveStorage(&stock, local, pkg->family))
+        found = FindClaudeCodeIn(stock.storageDir, &best, out, cch);
+    folders = Util_FindFiles(roaming, STOCK_FOLDER L"-*", &folder, TRUE);
+    if (folders == INVALID_HANDLE_VALUE) return found;
+    do {
+        if ((folder.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            SUCCEEDED(StringCchPrintfW(dataDir, ARRAYSIZE(dataDir), L"%s\\%s", roaming, folder.cFileName)) &&
+            FindClaudeCodeIn(dataDir, &best, out, cch))
+            found = TRUE;
+    } while (FindNextFileW(folders, &folder));
+    FindClose(folders);
     return found;
 }
 
@@ -323,21 +390,42 @@ int wmain(void)
           "reasons.join(\", \")" },
         { "a quit from the window logs \"Quitting app\"", "Quitting app" },
         /* "beforeQuit: handler ..." and "willQuit: handler ...": one template, a name for each of Electron's events. */
-        { "a quit logs \"<name>: handler ... quitting\"", ": handler is ready for quit, so quitting" },
+        { "a quit logs \"<name>: handler fired, going down\"", ": handler fired, going down" },
         { "... named beforeQuit for Electron's before-quit", "\"before-quit\",\x01(\"beforeQuit\")" },
         { "... and willQuit for its will-quit", "\"will-quit\",\x01(\"willQuit\")" },
         /* "[Auth] Using system browser for: /login/...": the tag and the text apart. */
         { "the window that opens the browser logs \"Using system browser for:\"", " Using system browser for: %s" },
         { "... tagged [Auth]", "logPrefix??\"[Auth]\"" },
         { "other windows ignore a sign-in they did not start", "does not answer a sign-in this app started" },
-        { "session entries live in claude-code-sessions, in files that start with local_", "=\"claude-code-sessions\",\x01=\"local_\"" },
-        { "config.json names the account signed in (lastKnownAccountUuid)", "lastKnownAccountUuid" },
+        /* Core_LinkKind: which links are a sign-in, and of which kind. */
+        { "a sign-in link sent by e-mail is claude://claude.ai/magic-link", ".MagicLink=\"magic-link\"", ".SSOCallback=\"sso-callback\"" },
+        { "... the one of a connector is mcp-auth-callback", ".McpAuthCallback=\"mcp-auth-callback\"", ".SSOCallback=\"sso-callback\"" },
+        { "... Google's answer is login/google-auth", ".GoogleAuth=\"/google-auth\"" },
+        /* Core_LinkSession: the links that name a session of this PC. */
+        { "a link names a session local_<letters, digits, dashes>", "=/^local_[A-Za-z0-9-]{1,64}$/;function", "===\"last\"||" },
+        { "... in claude://code/continue?session=<id>", ".pathname===\"/continue\"", ".searchParams.get(\"session\")" },
+        { "... and claude://claude.ai/epitaxy/<id>", ".pathname!==\"/epitaxy\"&&!", ".pathname.startsWith(\"/epitaxy/\")" },
+        { "Claude does not start when an argument follows a link that has no \"--\" before it", "no argument may follow a link, and only one link" },
+        /* Profiles_ResolveStorage: where Main's data is, and what tells that it moved. */
+        { "Main's data can be in %LOCALAPPDATA%\\Claude-Data", "=\"-Data\";function", ".join(\x01.LOCALAPPDATA,`${\x01}${\x01}`)" },
+        { "... Claude's records of a move are .user-data-<what>.<package>", "=(\x01,\x01)=>`.user-data-${\x01}.${\x01.toLowerCase()}`",
+          "=[\"left\",\"blocked\",\"back\",\"copied\",\"whole\",\"uncopied\",\"parent\"]" },
+        { "... and an installation's id is in ant-did", "=\"ant-did\"," },
+        { "session entries live in claude-code-sessions", "=\"claude-code-sessions\",", "=\"imported-staging\"" },
+        { "... in files that start with local_", "=\"local_\",", "=\"claude-code-sessions\"," },
+        { "Cowork's tasks live in local-agent-mode-sessions", "=\"local-agent-mode-sessions\"," },
+        { "config.json names the account signed in (lastKnownAccountUuid)", "=\"lastKnownAccountUuid\"" },
+        { "... and its organization in use (lastActiveOrgUuid)", "=\"lastActiveOrgUuid\"", "=\"lastKnownAccountUuid\"" },
+        { "... and whether the window is signed in (windowSizeWasSignedIn)", "=\"windowSizeWasSignedIn\"", "=\"lastKnownAccountUuid\"" },
+        { "a window of an artifact installed as an app has an ID of its own", "return`Anthropic.Claude.ArtifactApp.${\x01}`" },
         { "a star is isStarred in the entry", "isStarred" },
+        { "... and a session with a copy on Claude's servers (pinCopyId) takes the copy's star", "pinCopyId:" },
         { "an archived session is isArchived in the entry", "isArchived" },
         { "entries keep lastActivityAt", "lastActivityAt" },
         { "entries name their transcript (cliSessionId)", "cliSessionId" },
         { "entries keep originCwd", "originCwd" },
         { "entries keep titleSource", "titleSource" },
+        { "... and when the title was given (titleSetAtMs)", "titleSetAtMs:" },
         { "an SSH session's entry has sshConfig (not listed)", "sshConfig" },
         { "a WSL session's entry has wslConfig (not listed)", "wslConfig" },
         { "a cloud session's entry has cloudSessionId or movedToCloud (not listed)", "movedToCloud" },
@@ -345,27 +433,32 @@ int wmain(void)
         /* Delete session everywhere removes what Claude's own delete removes (sessionedit.c). */
         { "entries name the session's earlier transcripts: priorCliSessionIds", "priorCliSessionIds", "preClearCliSessionId" },
         { "... preClearCliSessionId and unarchivedCliSessionId", "unarchivedCliSessionId", "preClearCliSessionId" },
-        { "Claude's delete leaves a deleted_<id> mark holding the time", "\"deleted_\";", "[SessionTombstones]" },
+        { "... overflowCliSessionIds", "overflowCliSessionIds", "priorCliSessionIds" },
+        { "... and givenUpCliSessionIds", "givenUpCliSessionIds", "overflowCliSessionIds" },
+        { "Claude's delete leaves a deleted_<id> mark", "=\"deleted_\";" },
+        { "... holding the time", "[SessionTombstones] Failed to write tombstone:", ",String(\x01)).catch(" },
         { "... for the entry's own id and the transcripts no other session claims",
-          "),\x01=[...new Set([\x01.startsWith(\"local_\")?", "!\x01.has(\x01))))];await \x01((0,\x01.dirname)(\x01),\x01,Date.now())" },
-        { "... lets the session's transcripts go (reason \"delete\")", ",\"delete\",{mayRelease:" },
-        { "... marking each in its project folder with <id>.desktop-released.json (gone here with the transcript)",
-          "releasedAt:(new Date).toISOString(),reason:", "desktop-released marker: write failed" },
+          "idsToTombstone(\x01,\x01){let \x01=this.cliSessionIdsClaimedByLoadedSessions(", "...this.localTranscriptIds(\x01),...\x01])].filter(" },
+        { "... marks a transcript it cannot remove with <id>.desktop-released.json (gone here with the transcript)",
+          "releasedAt:new Date().toISOString(),reason:\"delete\"" },
         { "... the marks being named <id>.desktop-released.json", "=\".desktop-released.json\"" },
         { "... removes beside the transcript <id>.ccr-tip.json, <id>.precompact.json and <id>.jsonl.pre-import, nothing else",
           "=[\".ccr-tip.json\",\".precompact.json\",`.jsonl${\x01}`],",
           "[\"file-history\",\"session-env\",\"uploads\",\"tasks\",\"image-cache\"]" },
         { "... .pre-import being the transcript as it was before Claude took it in", "=\".pre-import\",",
           "Transcript changed while it was being adopted" },
-        { "... removes Claude Code's temporary folder of the session, <temp>\\<project>\\<id>", "\"temp session dir\"",
-          "\"temp project dir\"" },
+        { "... removes Claude Code's temporary folder of the session, <temp>\\<project>\\<id>", ",\"temp session dir\")",
+          ".basename)(\x01)===\"s\"?" },
+        { "... in every project's folder", ",\"temp project dir\")" },
+        /* Core_ShortTempName. */
+        { "... and <temp>\\s\\<short name>, 12 digits made from the session's id",
+          ".createHash)(\"sha256\").update(\x01.toLowerCase()).digest();return String(", ".readBigUInt64BE()%10n**12n).padStart(12,\"0\")" },
         { "... <temp> being CLAUDE_CODE_TMPDIR, else the system's temporary folder",
-          "process.env.CLAUDE_CODE_TMPDIR??(process.platform===\"darwin\"?\"/tmp\":(0,", ".tmpdir)()" },
+          "process.env.CLAUDE_CODE_TMPDIR??", "process.platform===\"darwin\"?\"/tmp\":(0,\x01.tmpdir)()" },
         { "... with claude in it on Windows", "process.platform===\"win32\"?\"claude\":" },
         { "... removes the entry's staged import transcript (stagedTranscriptPath, in imported-staging)",
           "\"imported-staging\"))&&await", "staged import transcript could not be removed on delete" },
-        { "... and a session's own scratch workspace when no other session works there", "removeScratchWorkspace(",
-          "scratch workspace removal on delete failed" },
+        { "... and a session's own scratch workspace when no other session works there", "scratch workspace removal on delete failed" },
         { "... the session's file-history, session-env, uploads, tasks and image-cache folders",
           "[\"file-history\",\"session-env\",\"uploads\",\"tasks\",\"image-cache\"]", "[\"startup-perf\",\".json\"]]" },
         { "... and its debug, usage-data and startup-perf files",
@@ -383,17 +476,10 @@ int wmain(void)
         /* Electron's names for the reasons of a Windows session end, as narrow text. */
         { "Windows closing Claude to update it gives the reason \"close-app\"", "close-app", "logoff" },
     };
+    /* Claude Code's binary holds compiled code: its texts alone can be looked for. */
     Fact cli[] = {
         { "Claude Code finds a transcript by id in any project when resuming", "tengu_transcript_id_scan_fallback" },
-        /* Core_ProjectDirName: the projects folder, then the working folder's name, as written in the projects module. */
-        { "a folder's transcripts go in projects\\<a name made from its path>",
-          "(),\"projects\")}function \x01(e){return \x01()??\x01(e)}" },
-        { "... every character but a-z A-Z 0-9 as '-', past " VALUE_TEXT(CORE_PROJECT_NAME_MAX) " characters cut with a hash of its own",
-          "=" VALUE_TEXT(CORE_PROJECT_NAME_MAX) ";function \x01(e){return Math.abs(\x01(e)).toString(36)}function \x01(e){return "
-          "e.replace(/[^a-zA-Z0-9]/g,\"-\")}" },
-        { "each running Claude Code records its session and its process start time (procStart) in ~/.claude/sessions",
-          "pid:process.pid,sessionId:", "procStart:await " },
-        { "transcript lines and session records carry their session id as \"sessionId\"", "\"sessionId\"" },
+        { "Claude Code's temporary folders are in CLAUDE_CODE_TMPDIR when it is set", "CLAUDE_CODE_TMPDIR" },
     };
     ClaudePackage pkg;
     WCHAR path[MAX_PATH], code[MAX_PATH];
@@ -414,6 +500,7 @@ int wmain(void)
     else ReportUnreadable(pkg.exe);
     CheckTrayIcons(&pkg);
     CheckLockFiles(&pkg);
+    CheckRunningSessions();
     if (FindClaudeCode(&pkg, code, ARRAYSIZE(code))) {
         wprintf(L"Claude Code %s\n", code);
         if (ScanFileForFacts(code, cli, ARRAYSIZE(cli))) ReportFacts(code, cli, ARRAYSIZE(cli));

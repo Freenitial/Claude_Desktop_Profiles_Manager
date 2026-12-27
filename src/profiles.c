@@ -2,7 +2,9 @@
  * A profile is a folder directly under %APPDATA%: "Claude" is the one the
  * regular Claude icon opens, every other one is "Claude-<name>". Folders must
  * stay directly under %APPDATA%: Claude's Cowork VM service looks for its disk
- * image at %APPDATA%\<folder>\vm_bundles.
+ * image at %APPDATA%\<folder>\vm_bundles. Only Claude itself keeps "Claude",
+ * its Main profile, elsewhere: in its package or in Claude-Data
+ * (Profiles_ResolveStorage).
  *
  * The folder name never changes once created (Claude stores absolute paths
  * inside a profile), so renaming only changes the display name kept in
@@ -20,18 +22,76 @@ static void ProfileKey(const WCHAR *folder, WCHAR *out, size_t cch)
     StringCchPrintfW(out, cch, REG_PROFILES L"\\%s", folder);
 }
 
-/* A missing stock folder is virtualized by the package. An inaccessible
- * Roaming folder is not evidence of that absence, so it cannot select a
- * different data store. Resolving a path never creates a profile folder. */
+/* Claude keeps Main's data in %LOCALAPPDATA%\Claude-Data\<package>, the
+ * package's name in lower case, on a new installation, and moves Windows 10's
+ * there from its package. A folder given with --user-data-dir never moves. */
+#define MOVED_DATA_PARENT L"Claude-Data"
+#define MOVED_DATA_LABEL  L"%LOCALAPPDATA%\\" MOVED_DATA_PARENT
+#define CLAUDE_INSTALL_ID L"ant-did"          /* in every data folder Claude has run on */
+#define MOVE_RECORD       L".user-data-"      /* .user-data-<what>.<package>: Claude's notes on a move */
+#define CLAUDE_LOCK_FILE  L"lockfile"
+
+static BOOL HasMoveRecord(const WCHAR *dir, const WCHAR *what, const WCHAR *package)
+{
+    WCHAR path[MAX_PATH];
+    return SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\" MOVE_RECORD L"%s.%s", dir, what, package)) && Util_FileExists(path);
+}
+
+/* When the oldest item of a data folder was made, Claude's records of a move
+ * and its lock file aside; FALSE when it holds no other, or is not there. */
+static BOOL OldestItem(const WCHAR *dir, FILETIME *oldest)
+{
+    WIN32_FIND_DATAW item;
+    HANDLE search = Util_FindFiles(dir, L"*", &item, FALSE);
+    BOOL any = FALSE;
+    if (search == INVALID_HANDLE_VALUE) return FALSE;
+    do {
+        if (wcscmp(item.cFileName, L".") == 0 || wcscmp(item.cFileName, L"..") == 0 || Core_EqualsI(item.cFileName, CLAUDE_LOCK_FILE) ||
+            _wcsnicmp(item.cFileName, MOVE_RECORD, wcslen(MOVE_RECORD)) == 0)
+            continue;
+        if (!any || CompareFileTime(&item.ftCreationTime, oldest) < 0) *oldest = item.ftCreationTime;
+        any = TRUE;
+    } while (FindNextFileW(search, &item));
+    FindClose(search);
+    return any;
+}
+
+/* Main's folder in Claude-Data, when Claude runs on it: whenever it is there,
+ * unless Claude noted that it went back, or its package still holds data that
+ * folder was not made from (the package's is then older). */
+static BOOL MovedDataDir(const WCHAR *localAppData, const WCHAR *family, WCHAR *out, size_t cch)
+{
+    WCHAR package[RTL_FIELD_SIZE(ClaudePackage, family) / sizeof(WCHAR)], inPackage[MAX_PATH], installId[MAX_PATH];
+    FILETIME packaged, moved;
+    if (!LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, family, -1, package, ARRAYSIZE(package), NULL, NULL, 0) ||
+        FAILED(StringCchPrintfW(out, cch, L"%s\\" MOVED_DATA_PARENT L"\\%s", localAppData, package)) || !Util_DirExists(out) ||
+        !Core_PackageCachePath(localAppData, family, L"Roaming", STOCK_FOLDER, inPackage, ARRAYSIZE(inPackage)))
+        return FALSE;
+    if (HasMoveRecord(inPackage, L"back", package)) return FALSE;
+    if (HasMoveRecord(inPackage, L"left", package) || HasMoveRecord(out, L"whole", package) || !OldestItem(inPackage, &packaged)) return TRUE;
+    return SUCCEEDED(StringCchPrintfW(installId, ARRAYSIZE(installId), L"%s\\" CLAUDE_INSTALL_ID, out)) && Util_FileExists(installId) &&
+           OldestItem(out, &moved) && CompareFileTime(&moved, &packaged) < 0;
+}
+
+/* Where the profile's files are; for Main, `dataDir` is %APPDATA%\Claude on
+ * entry. Claude's own order: its folder in Claude-Data, %APPDATA%\Claude, then
+ * the package's private copy of it. An inaccessible Roaming folder is not
+ * evidence that it is missing, so it cannot select a different data store.
+ * Resolving a path never creates a profile folder. */
 BOOL Profiles_ResolveStorage(Profile *p, const WCHAR *localAppData, const WCHAR *family)
 {
-    WCHAR parent[MAX_PATH], *slash;
+    WCHAR parent[MAX_PATH], moved[MAX_PATH], *slash;
     DWORD attributes;
     if (!p) return FALSE;
-    p->storageDir[0] = 0;
+    p->storageDir[0] = p->movedFrom[0] = 0;
     if (!p->dataDir[0]) return FALSE;
     if (!p->isStock)
         return SUCCEEDED(StringCchCopyW(p->storageDir, ARRAYSIZE(p->storageDir), p->dataDir));
+    if (localAppData && *localAppData && family && *family && MovedDataDir(localAppData, family, moved, ARRAYSIZE(moved))) {
+        StringCchCopyW(p->movedFrom, ARRAYSIZE(p->movedFrom), p->dataDir);
+        StringCchCopyW(p->dataDir, ARRAYSIZE(p->dataDir), moved);
+        return SUCCEEDED(StringCchCopyW(p->storageDir, ARRAYSIZE(p->storageDir), moved));
+    }
     switch (Util_QueryPath(p->dataDir, &attributes)) {
     case PATH_PRESENT:
         return (attributes & FILE_ATTRIBUTE_DIRECTORY) &&
@@ -53,6 +113,15 @@ BOOL Profiles_ResolveStorage(Profile *p, const WCHAR *localAppData, const WCHAR 
         return FALSE;
     }
     return TRUE;
+}
+
+/* The profile's data folder as the user reads it: %APPDATA%\<folder>, or
+ * where Claude keeps Main now. */
+void Profiles_ShownFolder(const Profile *p, WCHAR *out, size_t cch)
+{
+    const WCHAR *name = p->movedFrom[0] ? wcsrchr(p->dataDir, L'\\') : NULL;
+    if (name) StringCchPrintfW(out, cch, L"%s%s", MOVED_DATA_LABEL, name);
+    else StringCchPrintfW(out, cch, L"%%APPDATA%%\\%s", p->folder);
 }
 
 static void Fill(Profile *p, const WCHAR *appData, const WCHAR *folder, BOOL isStock, const ClaudePackage *pkg)

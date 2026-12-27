@@ -4,7 +4,8 @@
  * each path), the AppUserModelID check, renamed names, the pass after a
  * change of language, folders read once, the recorded shortcuts (read,
  * forgotten once deleted, following a rename), what counts as the Start menu
- * and the removal visitors. The shell is not told about the private files,
+ * and the removal visitors; and icons.c's files after a change of Claude's
+ * artwork. The shell is not told about the private files,
  * and the log goes to the private folder.
  */
 #include "../src/app.h"
@@ -849,6 +850,47 @@ static BOOL RemovePrivateFolder(void)
     return RemoveDirectoryW(g_root);
 }
 
+/* A package whose artwork is the one of the Windows program `name`. */
+static BOOL PackageOf(const WCHAR *name, ClaudePackage *pkg)
+{
+    WCHAR windows[MAX_PATH];
+    ZeroMemory(pkg, sizeof *pkg);
+    pkg->found = GetWindowsDirectoryW(windows, ARRAYSIZE(windows)) &&
+                 SUCCEEDED(StringCchPrintfW(pkg->exe, ARRAYSIZE(pkg->exe), L"%s\\%s", windows, name)) && Util_FileExists(pkg->exe);
+    return pkg->found;
+}
+
+/* A profile's icon follows Claude's artwork: an icon drawn on an earlier one
+ * is stale, whatever version of Claude it came with. */
+static void CheckIconArtwork(void)
+{
+    ClaudePackage earlier, later, moved;
+    Profile profile;
+    WCHAR first[MAX_PATH], second[MAX_PATH], third[MAX_PATH], own[MAX_PATH], icons[MAX_PATH];
+    BOOL ready;
+    ZeroMemory(&profile, sizeof profile);
+    StringCchCopyW(profile.folder, ARRAYSIZE(profile.folder), L"Claude-Artwork fixture");
+    StringCchCopyW(profile.name, ARRAYSIZE(profile.name), L"Artwork");
+    ready = PackageOf(L"explorer.exe", &earlier) && PackageOf(L"regedit.exe", &later) && PackageOf(L"regedit.exe", &moved) &&
+            PrivatePath(L"artwork.exe", moved.exe, ARRAYSIZE(moved.exe)) && CopyFileW(later.exe, moved.exe, TRUE) &&
+            PrivatePath(L"icons", icons, ARRAYSIZE(icons));
+    Check("icon artwork: fixtures", ready);
+    if (!ready) return;
+    Check("icon artwork: an icon is made", Icons_Ensure(&earlier, &profile, first, ARRAYSIZE(first)) && Util_FileExists(first));
+    Check("icon artwork: an icon that shows it is current", !Icons_IsStale(&earlier, &profile));
+    Check("icon artwork: another artwork makes the icon stale", Icons_IsStale(&later, &profile));
+    Check("icon artwork: another artwork has an icon of its own",
+          Icons_Ensure(&later, &profile, second, ARRAYSIZE(second)) && Util_FileExists(second) && !Core_PathEquals(first, second));
+    Check("icon artwork: the same artwork in another version keeps its icon",
+          Icons_Ensure(&moved, &profile, third, ARRAYSIZE(third)) && Core_PathEquals(second, third));
+    Check("icon artwork: without Claude, the manager's own", Icons_IsStale(NULL, &profile) == FALSE &&
+          !(Icons_Ensure(NULL, &profile, own, ARRAYSIZE(own)) && Core_PathEquals(own, second)));
+    Icons_DeleteStale(&profile, second);
+    Check("icon artwork: the earlier icon goes", !Util_FileExists(first) && Util_FileExists(second) && !Icons_IsStale(&later, &profile));
+    Icons_DeleteStale(&profile, NULL);
+    Check("icon artwork: every icon goes with the profile", !Util_FileExists(second) && RemoveDirectoryW(icons));
+}
+
 int wmain(void)
 {
     WCHAR temporary[MAX_PATH], lnk[MAX_PATH], missing[MAX_PATH], notLink[MAX_PATH], keyPath[128];
@@ -891,6 +933,7 @@ int wmain(void)
     CheckRenamedPaths();
     CheckLanguagePass();
     CheckFolderReadOnce();
+    CheckIconArtwork();
 
     privateUser = OpenPrivateUserKey(keyPath, ARRAYSIZE(keyPath));
     if (privateUser && RegOverridePredefKey(HKEY_CURRENT_USER, privateUser) == ERROR_SUCCESS) {

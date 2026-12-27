@@ -7,7 +7,7 @@ Guidance for AI assistants working in this repository.
 Claude Desktop Profiles Manager: one Win32 C executable that runs several Claude Desktop
 accounts side by side on Windows. It never modifies Claude Desktop; it starts the
 installed MSIX app with a separate `--user-data-dir` per profile, routes
-`claude://` links to the right window, and manages shortcuts. User-facing
+`claude://` links and clicks on notifications to the right window, and manages shortcuts. User-facing
 overview: `README.md`. Building and releasing: `BUILD.md`. Mechanics and the
 measured facts behind them: `docs/HOW-IT-WORKS.md` - read it before changing
 launching or routing.
@@ -23,19 +23,25 @@ Every file and what it holds: [BUILD.md](BUILD.md#project-structure), "Project s
    `IApplicationActivationManager::ActivateApplication`, which gives the process
    its package identity (Claude's updater breaks without it) and passes the
    arguments through. `CreateProcess` on the WindowsApps exe is only the
-   fallback when activation fails.
+   fallback when activation fails, never during an update of Claude
+   (`CLAUDE_BEING_UPDATED`: try again a moment later).
 2. **Create a profile folder before its first launch**, never the stock
    `%APPDATA%\Claude`. With package identity, a missing `--user-data-dir` is
    silently redirected into the package's `LocalCache`.
 3. **Profile folders stay directly under `%APPDATA%`** (Cowork VM) and are never
    renamed (Claude stores absolute paths in them); only display names change.
+   Main's folder is the one Claude picks (`Profiles_ResolveStorage`, in
+   Claude's own order): never create, move or guess it.
 4. **Arguments are built by `Core_BuildLaunchArgs`** and links cleaned by
    `Core_SanitizeUrl`: a quote, backslash or space in a `claude://` link would
-   otherwise inject Chromium switches.
-5. **Routing follows what the app did, not what the user declared**: sign-in
-   links go to the window whose `main.log` last logged
-   `[Auth] Using system browser for:`. No marker files, arm windows or
-   "sign in" shortcuts.
+   otherwise inject Chromium switches. A link goes last, after `--`: Claude
+   does not start otherwise.
+5. **Routing follows what the app did, not what the user declared**: the
+   return of a sign-in goes to the window whose `main.log` last logged
+   `[Auth] Using system browser for:`, a link that names a session to a
+   profile that has it, a sign-in link received by e-mail to one window only
+   (any window takes it, and changes account). No marker files, arm windows
+   or "sign in" shortcuts.
 6. **Running detection is read-only**: `Chrome_MessageWindow` titles, and
    change notifications on a profile's folder to see it start. Do not open
    Chromium's `lockfile` (an exclusive open can make Claude think it is a
@@ -69,6 +75,12 @@ Every file and what it holds: [BUILD.md](BUILD.md#project-structure), "Project s
     profile waits in `pending-sessions-<folder>.txt` (`SessionEdit_Change`)
     and is made once it closes. A session reaches a profile through
     `claude://resume`, which makes the entry: never write a new entry.
+14. **Clicks on Claude's notifications go to the window that showed them.**
+    `notify.c` names this program's class as the activator of Claude's
+    identities (`HKCU\Software\Classes\AppUserModelId`), so that Windows does
+    not start Main; it lets that window come forward and opens a profile only
+    when none does. Another program's activator is left; uninstalling removes
+    ours.
 
 ## Conventions
 

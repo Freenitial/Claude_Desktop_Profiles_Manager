@@ -508,6 +508,7 @@ struct MemoryRegistry {
     MemoryValue values[VALUE_COUNT];
     int writes, failures[3];
     BOOL failAfterStore;
+    int pinsRead[2], countCalls;        /* what Windows answers when it counts the pins: before a write, then after */
     int written[16], writtenCount;      /* the values written or erased, in order */
     int reads[VALUE_COUNT];             /* each value's reads so far */
     int changedValue, changeAtReads[3]; /* before these reads of that value (from 1)... */
@@ -583,11 +584,18 @@ static LSTATUS MemoryErase(void *context, const WCHAR *name)
 static TaskbarPin_ValueIO MemoryAccess(MemoryRegistry *registry)
 {
     TaskbarPin_ValueIO io;
+    ZeroMemory(&io, sizeof io);
     io.context = registry;
     io.read = MemoryRead;
     io.write = MemoryWrite;
     io.erase = MemoryErase;
     return io;
+}
+
+static int MemoryCountPins(void *context)
+{
+    MemoryRegistry *registry = (MemoryRegistry *)context;
+    return registry->pinsRead[registry->countCalls++ ? 1 : 0];
 }
 
 static void StoreValue(MemoryValue *value, DWORD type, const void *data, DWORD bytes)
@@ -640,43 +648,78 @@ static void MemoryBase(const MemoryRegistry *registry, TaskbarPin_Value base[2])
     }
 }
 
+/* The prepared pair; with `leave`, entries leave the list. */
+static TaskbarPin_NewValues NewPair(BOOL leave)
+{
+    TaskbarPin_NewValues values;
+    values.list = kListAfter;
+    values.listLen = sizeof kListAfter;
+    values.records = kRecordsAfter;
+    values.recordsLen = sizeof kRecordsAfter;
+    values.entriesLeave = leave;
+    values.pins = -1;
+    return values;
+}
+
 /* The prepared pair committed over the values `registry` holds now. */
-static HRESULT CommitOverCurrent(MemoryRegistry *registry, TaskbarPin_CommitResult *result)
+static HRESULT CommitOverCurrent(MemoryRegistry *registry, BOOL leave, TaskbarPin_CommitResult *result)
 {
     static MemoryRegistry read;
+    const TaskbarPin_NewValues values = NewPair(leave);
     TaskbarPin_ValueIO io = MemoryAccess(registry);
     TaskbarPin_Value base[2];
     read = *registry;
     MemoryBase(&read, base);
-    return TaskbarPin_CommitPrepared(&io, base, kListAfter, sizeof kListAfter, kRecordsAfter, sizeof kRecordsAfter, TRUE, result);
+    return TaskbarPin_CommitPrepared(&io, base, &values, result);
 }
 
 static void TestCommitFailures(void)
 {
     static MemoryRegistry registry, before, read;
+    const TaskbarPin_NewValues values = NewPair(FALSE);
     TaskbarPin_ValueIO io = MemoryAccess(&registry);
     TaskbarPin_Value base[2];
     TaskbarPin_CommitResult result;
     DWORD version = LIST_VERSION + 1;
     HRESULT hr;
-    int fail, after, absent, failuresBefore;
-    for (absent = 0; absent < 2; absent++) for (after = 0; after < 2; after++) for (fail = 1; fail <= 4; fail++) {
+    int fail, after, absent, leave, failuresBefore;
+    for (leave = 0; leave < 2; leave++) for (absent = 0; absent < 2; absent++) for (after = 0; after < 2; after++) for (fail = 1; fail <= 4; fail++) {
         SeedMemoryRegistry(&registry, absent);
         before = registry;
         registry.failures[0] = fail;
         registry.failAfterStore = after;
         failuresBefore = g_failures;
-        hr = CommitOverCurrent(&registry, &result);
+        hr = CommitOverCurrent(&registry, leave, &result);
         Check("write: failure at each value is reported", hr == HRESULT_FROM_WIN32(ERROR_WRITE_FAULT));
         Check("write: complete values and absence restored after each failure", memcmp(registry.values, before.values, sizeof registry.values) == 0);
         Check("write: a rolled back list lets a new shortcut be cleaned up", !result.listCommitted && !result.uncertain && !result.rollbackError);
-        if (g_failures != failuresBefore) printf("        with values absent %d, failing after storing %d, at write %d\n", absent, after, fail);
+        Check("write: the pair is put back the last one written first", fail == 1 ||
+              (registry.written[registry.writtenCount - 1] == (leave ? LIST_VALUE : RECORDS_VALUE) &&
+               registry.written[registry.writtenCount - 2] == (leave ? RECORDS_VALUE : LIST_VALUE)));
+        if (g_failures != failuresBefore)
+            printf("        with entries leaving %d, values absent %d, failing after storing %d, at write %d\n", leave, absent, after, fail);
     }
+
+    /* Entries leave the list: its records are put back before it. */
+    SeedMemoryRegistry(&registry, FALSE);
+    registry.failures[0] = 4;
+    registry.failures[1] = 7;
+    hr = CommitOverCurrent(&registry, TRUE, &result);
+    Check("write: records that cannot be put back keep the shorter list", FAILED(hr) && result.listCommitted && result.uncertain &&
+          MemoryValueIs(&registry, LIST_VALUE, REG_BINARY, kListAfter, sizeof kListAfter) &&
+          MemoryValueIs(&registry, RECORDS_VALUE, REG_BINARY, kRecordsAfter, sizeof kRecordsAfter));
+    SeedMemoryRegistry(&registry, FALSE);
+    registry.failures[0] = 4;
+    registry.failures[1] = 8;
+    hr = CommitOverCurrent(&registry, TRUE, &result);
+    Check("write: a shorter list that stays gets its records again", FAILED(hr) && result.listCommitted && result.uncertain &&
+          MemoryValueIs(&registry, LIST_VALUE, REG_BINARY, kListAfter, sizeof kListAfter) &&
+          MemoryValueIs(&registry, RECORDS_VALUE, REG_BINARY, kRecordsAfter, sizeof kRecordsAfter));
 
     SeedMemoryRegistry(&registry, FALSE);
     registry.failures[0] = 4;
     registry.failures[1] = 7;
-    hr = CommitOverCurrent(&registry, &result);
+    hr = CommitOverCurrent(&registry, FALSE, &result);
     Check("write: a failed list rollback keeps the referenced shortcut", FAILED(hr) && result.listCommitted && result.uncertain);
     Check("write: a failed list rollback keeps the records matching it", MemoryValueIs(&registry, LIST_VALUE, REG_BINARY, kListAfter, sizeof kListAfter) &&
           MemoryValueIs(&registry, RECORDS_VALUE, REG_BINARY, kRecordsAfter, sizeof kRecordsAfter));
@@ -684,7 +727,7 @@ static void TestCommitFailures(void)
     SeedMemoryRegistry(&registry, FALSE);
     registry.failures[0] = 4;
     registry.failures[1] = 8;
-    hr = CommitOverCurrent(&registry, &result);
+    hr = CommitOverCurrent(&registry, FALSE, &result);
     Check("write: a records rollback failure reports the pin kept", FAILED(hr) && result.listCommitted && result.uncertain);
     Check("write: the prepared pair stays aligned after a records rollback failure",
           MemoryValueIs(&registry, LIST_VALUE, REG_BINARY, kListAfter, sizeof kListAfter) &&
@@ -695,7 +738,7 @@ static void TestCommitFailures(void)
     registry.failures[0] = 4;
     registry.failures[1] = 8;
     registry.failAfterStore = TRUE;
-    hr = CommitOverCurrent(&registry, &result);
+    hr = CommitOverCurrent(&registry, FALSE, &result);
     Check("write: a reported rollback error can be verified as restored bytes", FAILED(hr) && !result.listCommitted && result.uncertain &&
           memcmp(registry.values, before.values, sizeof registry.values) == 0);
 
@@ -703,20 +746,20 @@ static void TestCommitFailures(void)
     registry.failures[0] = 4;
     registry.failures[1] = 8;
     registry.failures[2] = 9;
-    hr = CommitOverCurrent(&registry, &result);
+    hr = CommitOverCurrent(&registry, FALSE, &result);
     Check("write: an unconfirmed pair keeps its shortcut", FAILED(hr) && result.uncertain);
 
     SeedMemoryRegistry(&registry, FALSE);
     registry.values[COUNTER_VALUE].type = REG_BINARY;
     before = registry;
-    hr = CommitOverCurrent(&registry, &result);
+    hr = CommitOverCurrent(&registry, FALSE, &result);
     Check("write: a malformed counter refuses changes", hr == HRESULT_FROM_WIN32(ERROR_INVALID_DATA) && registry.writes == 0 &&
           memcmp(registry.values, before.values, sizeof registry.values) == 0);
 
     SeedMemoryRegistry(&registry, FALSE);
     StoreValue(&registry.values[VERSION_VALUE], REG_DWORD, &version, sizeof version);
     before = registry;
-    hr = CommitOverCurrent(&registry, &result);
+    hr = CommitOverCurrent(&registry, FALSE, &result);
     Check("write: a list of another form is never written over", hr == HRESULT_FROM_WIN32(ERROR_INVALID_DATA) && registry.writes == 0 &&
           memcmp(registry.values, before.values, sizeof registry.values) == 0);
 
@@ -726,17 +769,19 @@ static void TestCommitFailures(void)
     StoreValue(&registry.values[RECORDS_VALUE], REG_BINARY, kRecordsAfter, sizeof kRecordsAfter);
     before = registry;
     MemoryBase(&read, base);
-    hr = TaskbarPin_CommitPrepared(&io, base, kListAfter, sizeof kListAfter, kRecordsAfter, sizeof kRecordsAfter, TRUE, &result);
+    hr = TaskbarPin_CommitPrepared(&io, base, &values, &result);
     Check("write: a list changed since it was read is not written", hr == E_CHANGED_STATE && registry.writes == 0 &&
           memcmp(registry.values, before.values, sizeof registry.values) == 0 && !result.listCommitted && !result.uncertain);
     SeedMemoryRegistry(&read, TRUE);
     MemoryBase(&read, base);
-    hr = TaskbarPin_CommitPrepared(&io, base, kListAfter, sizeof kListAfter, kRecordsAfter, sizeof kRecordsAfter, TRUE, &result);
+    hr = TaskbarPin_CommitPrepared(&io, base, &values, &result);
     Check("write: values created since they were read as missing are not overwritten", hr == E_CHANGED_STATE && registry.writes == 0);
-    Check("write: a commit needs its base", TaskbarPin_CommitPrepared(&io, NULL, NULL, 0, NULL, 0, FALSE, &result) == E_INVALIDARG);
+    Check("write: a commit needs its base", TaskbarPin_CommitPrepared(&io, NULL, &values, &result) == E_INVALIDARG);
 }
 
-/* The records go first and the change counter last, as the taskbar writes them. */
+/* The records go first, but when entries leave the list: at no time are
+ * there fewer records than entries. The change counter goes last, as the
+ * taskbar writes it. */
 static void TestWriteOrder(void)
 {
     static MemoryRegistry registry;
@@ -744,14 +789,20 @@ static void TestWriteOrder(void)
     DWORD version = LIST_VERSION;
     HRESULT hr;
     SeedMemoryRegistry(&registry, FALSE);
-    hr = CommitOverCurrent(&registry, &result);
+    hr = CommitOverCurrent(&registry, TRUE, &result);
+    Check("order: the list before its records when entries leave it", hr == S_OK && result.listCommitted && registry.writtenCount == 4 &&
+          registry.written[0] == LIST_VALUE && registry.written[1] == RECORDS_VALUE && registry.written[2] == VERSION_VALUE &&
+          registry.written[3] == COUNTER_VALUE);
+
+    SeedMemoryRegistry(&registry, FALSE);
+    hr = CommitOverCurrent(&registry, FALSE, &result);
     Check("order: the pair is committed", hr == S_OK && result.listCommitted && !result.uncertain);
     Check("order: records, list, version, then the counter", registry.writtenCount == 4 && registry.written[0] == RECORDS_VALUE &&
           registry.written[1] == LIST_VALUE && registry.written[2] == VERSION_VALUE && registry.written[3] == COUNTER_VALUE);
     Check("order: the counter goes on from its value", CounterIs(&registry, 41));
 
     SeedMemoryRegistry(&registry, TRUE);
-    hr = CommitOverCurrent(&registry, &result);
+    hr = CommitOverCurrent(&registry, FALSE, &result);
     Check("order: missing values are created", hr == S_OK && MemoryValueIs(&registry, LIST_VALUE, REG_BINARY, kListAfter, sizeof kListAfter) &&
           MemoryValueIs(&registry, VERSION_VALUE, REG_DWORD, &version, sizeof version) && CounterIs(&registry, 1));
 }
@@ -776,6 +827,7 @@ static void TestSnapshotRereads(void)
 {
     static MemoryRegistry registry;
     static const BYTE grown[] = { 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 };
+    const TaskbarPin_NewValues values = NewPair(FALSE);
     TaskbarPin_ValueIO io = MemoryAccess(&registry);
     TaskbarPin_Value base[2];
     TaskbarPin_CommitResult result;
@@ -789,7 +841,7 @@ static void TestSnapshotRereads(void)
     registry.changedValue = LIST_VALUE;
     registry.changeAtReads[0] = 2;
     registry.change = ListGrows;
-    hr = TaskbarPin_CommitPrepared(&io, base, kListAfter, sizeof kListAfter, kRecordsAfter, sizeof kRecordsAfter, TRUE, &result);
+    hr = TaskbarPin_CommitPrepared(&io, base, &values, &result);
     Check("snapshot: a value that grew before its read is read again", hr == S_OK && registry.reads[LIST_VALUE] == 4 &&
           MemoryValueIs(&registry, LIST_VALUE, REG_BINARY, kListAfter, sizeof kListAfter));
 
@@ -799,7 +851,7 @@ static void TestSnapshotRereads(void)
     registry.changedValue = RECORDS_VALUE;
     registry.changeAtReads[0] = 2;
     registry.change = ValueDisappears;
-    hr = TaskbarPin_CommitPrepared(&io, base, kListAfter, sizeof kListAfter, kRecordsAfter, sizeof kRecordsAfter, TRUE, &result);
+    hr = TaskbarPin_CommitPrepared(&io, base, &values, &result);
     Check("snapshot: a value deleted before its read counts as missing", hr == S_OK &&
           MemoryValueIs(&registry, RECORDS_VALUE, REG_BINARY, kRecordsAfter, sizeof kRecordsAfter));
 
@@ -810,7 +862,7 @@ static void TestSnapshotRereads(void)
     registry.changeAtReads[1] = 4;
     registry.changeAtReads[2] = 6;
     registry.change = ValueGrowsByOne;
-    hr = TaskbarPin_CommitPrepared(&io, base, kListAfter, sizeof kListAfter, kRecordsAfter, sizeof kRecordsAfter, TRUE, &result);
+    hr = TaskbarPin_CommitPrepared(&io, base, &values, &result);
     Check("snapshot: a value that keeps growing fails the commit, writing nothing",
           hr == HRESULT_FROM_WIN32(ERROR_MORE_DATA) && registry.writes == 0);
 }
@@ -842,6 +894,7 @@ static void TestRegistryWrite(void)
     WCHAR id[40], path[128];
     HKEY key = NULL;
     DWORD disposition = 0, changes, version = LIST_VERSION;
+    TaskbarPin_NewValues values = NewPair(FALSE);
     TaskbarPin_ValueIO io;
     TaskbarPin_Value base[2];
     BYTE storage[2][128];
@@ -866,7 +919,7 @@ static void TestRegistryWrite(void)
                      RegSetValueExW(key, L"FavoritesChanges", 0, REG_DWORD, (const BYTE *)&changes, sizeof changes) == ERROR_SUCCESS)) {
             changes = 41;
             KeyBase(key, base, storage);
-            hr = TaskbarPin_CommitPrepared(&io, base, kListAfter, sizeof kListAfter, kRecordsAfter, sizeof kRecordsAfter, TRUE, &result);
+            hr = TaskbarPin_CommitPrepared(&io, base, &values, &result);
             Check("write: the registry takes a prepared pair", hr == S_OK && result.listCommitted && !result.uncertain);
             Check("write: list bytes", RegistryValueIs(key, L"Favorites", REG_BINARY, kListAfter, sizeof kListAfter));
             Check("write: records bytes", RegistryValueIs(key, L"FavoritesResolve", REG_BINARY, kRecordsAfter, sizeof kRecordsAfter));
@@ -874,9 +927,13 @@ static void TestRegistryWrite(void)
             Check("write: the counter goes on from its value", RegistryValueIs(key, L"FavoritesChanges", REG_DWORD, &changes, sizeof changes));
         }
         KeyBase(key, base, storage);
-        Check("write: a missing prepared buffer is refused", TaskbarPin_CommitPrepared(&io, base, NULL, 1, NULL, 0, FALSE, &result) == E_INVALIDARG);
+        values.list = NULL;
+        Check("write: a missing prepared buffer is refused", TaskbarPin_CommitPrepared(&io, base, &values, &result) == E_INVALIDARG);
         if (Prepared("write: private counter deleted", RegDeleteValueW(key, L"FavoritesChanges") == ERROR_SUCCESS)) {
-            hr = TaskbarPin_CommitPrepared(&io, base, NULL, 0, kRecordsBefore, sizeof kRecordsBefore, TRUE, &result);
+            values.listLen = 0;
+            values.records = kRecordsBefore;
+            values.recordsLen = sizeof kRecordsBefore;
+            hr = TaskbarPin_CommitPrepared(&io, base, &values, &result);
             changes = 1;
             Check("write: a records-only repair keeps the list", hr == S_OK && !result.listCommitted &&
                   RegistryValueIs(key, L"Favorites", REG_BINARY, kListAfter, sizeof kListAfter));
@@ -1468,6 +1525,94 @@ done:
     FreeBytes(&ourRecord);
 }
 
+/* Windows' own count of the pins: a list it reads otherwise is not touched,
+ * and one it does not read whole any more is put back. */
+static void TestWindowsCount(void)
+{
+    static const struct { const char *name; int before, after; BOOL kept; int counts; } kCases[] = {
+        { "windows' count: a list it reads whole after is kept", 2, 1, TRUE, 2 },
+        { "windows' count: a list it reads less of is put back", 2, 0, FALSE, 2 },
+        { "windows' count: more pins than entries here, nothing is written", 3, 1, FALSE, 1 },
+        { "windows' count: one that differed before says nothing after", 1, 0, TRUE, 1 },
+        { "windows' count: none to be had", -1, -1, TRUE, 1 },
+    };
+    static MemoryRegistry registry, before;
+    static FixtureEntry ours, other, retired;
+    static BYTE list[FIXTURE_CAPACITY], records[FIXTURE_CAPACITY], left[FIXTURE_CAPACITY], leftRecords[FIXTURE_CAPACITY];
+    TaskbarPin_ValueIO io = MemoryAccess(&registry);
+    Bytes listBytes, recordBytes, leftBytes, leftRecordBytes;
+    BYTE *ourRecord = NULL, otherRecord[5];
+    size_t ourRecordLen = 0, i;
+    HRESULT hr;
+    io.countPins = MemoryCountPins;
+    memset(otherRecord, 0xA1, sizeof otherRecord);
+    if (!Prepared("windows' count: entries built", MakeFixtureEntry(&ours, g_files.shortcut, g_files.id, FALSE, FALSE) &&
+                                                   MakeFixtureEntry(&other, g_files.otherFile, L"Unrelated.A", FALSE, FALSE) &&
+                                                   MakeFixtureEntry(&retired, g_files.secondOtherFile, L"Unrelated.B", TRUE, FALSE) &&
+                                                   SUCCEEDED(TaskbarPin_BuildRecord(ours.bytes, ours.size, &ourRecord, &ourRecordLen))))
+        goto done;
+    StartBytes(&listBytes, list, sizeof list);
+    Append(&listBytes, ours.bytes, ours.size);
+    Append(&listBytes, other.bytes, other.size);
+    StartBytes(&recordBytes, records, sizeof records);
+    AppendRecord(&recordBytes, ourRecord, ourRecordLen);
+    AppendRecord(&recordBytes, otherRecord, sizeof otherRecord);
+    StartBytes(&leftBytes, left, sizeof left);
+    Append(&leftBytes, other.bytes, other.size);
+    AppendListEnd(&leftBytes);
+    StartBytes(&leftRecordBytes, leftRecords, sizeof leftRecords);
+    AppendRecord(&leftRecordBytes, otherRecord, sizeof otherRecord);
+    AppendListEnd(&listBytes);
+    if (!Prepared("windows' count: lists fit", !listBytes.overflow && !recordBytes.overflow && !leftBytes.overflow && !leftRecordBytes.overflow))
+        goto done;
+    for (i = 0; i < ARRAYSIZE(kCases); i++) {
+        SeedPinValues(&registry, list, listBytes.len, records, recordBytes.len);
+        registry.pinsRead[0] = kCases[i].before;
+        registry.pinsRead[1] = kCases[i].after;
+        before = registry;
+        hr = TaskbarPin_RemoveFromList(&io, NULL, 0);
+        Check(kCases[i].name, hr == (kCases[i].kept ? S_OK : HRESULT_FROM_WIN32(ERROR_INVALID_DATA)) && registry.countCalls == kCases[i].counts &&
+              (kCases[i].kept ? MemoryValueIs(&registry, LIST_VALUE, REG_BINARY, left, leftBytes.len) &&
+                                MemoryValueIs(&registry, RECORDS_VALUE, REG_BINARY, leftRecords, leftRecordBytes.len) &&
+                                registry.written[0] == LIST_VALUE && registry.written[1] == RECORDS_VALUE
+                              : memcmp(registry.values, before.values, sizeof registry.values) == 0));
+    }
+
+    /* An entry Windows retired is none of its pins. */
+    StartBytes(&listBytes, list, sizeof list);
+    Append(&listBytes, retired.bytes, retired.size);
+    Append(&listBytes, ours.bytes, ours.size);
+    AppendListEnd(&listBytes);
+    StartBytes(&recordBytes, records, sizeof records);
+    AppendRecord(&recordBytes, otherRecord, 0);
+    AppendRecord(&recordBytes, ourRecord, ourRecordLen);
+    if (Prepared("windows' count: list with a retired entry fits", !listBytes.overflow && !recordBytes.overflow)) {
+        SeedPinValues(&registry, list, listBytes.len, records, recordBytes.len);
+        registry.pinsRead[0] = 1;
+        hr = TaskbarPin_RemoveFromList(&io, NULL, 0);
+        Check("windows' count: retired entries are left out of it", hr == S_OK && registry.countCalls == 2);
+        registry.countCalls = 0;
+        registry.writtenCount = 0;
+        Check("windows' count: not asked when nothing is written", TaskbarPin_RemoveFromList(&io, NULL, 0) == S_FALSE &&
+              registry.countCalls == 0 && registry.writtenCount == 0);
+    }
+done:
+    FreeBytes(&ourRecord);
+}
+
+/* The user's own list, only read: Windows reads no more pins than there are
+ * entries here. */
+static void TestUserList(void)
+{
+    int read, entries, retired;
+    if (!TaskbarPin_CountPins(&read, &entries, &retired)) {
+        printf("  skip  the user's pin list: none, or Windows does not count its pins\n");
+        return;
+    }
+    Check("the user's list: Windows reads it in the form known here", read <= entries);
+    if (read != entries - retired) printf("  note  the user's list: %d pins for Windows, %d entries, %d of them retired\n", read, entries, retired);
+}
+
 /* At uninstall our active entries and the entries of our shortcuts leave the
  * list; retired entries and other applications' stay, records aligned. */
 static void TestRemoveAtUninstall(void)
@@ -1786,6 +1931,7 @@ static void TestProfilePins(void)
     }
     TestAppsFolderEntry();
     TestEditRetries();
+    TestWindowsCount();
     TestRemoveAtUninstall();
     TestRepairInList();
     TestAddDropsShortcuts();
@@ -1862,6 +2008,7 @@ int wmain(void)
     TestSnapshotRereads();
     TestRegistryWrite();
     if (SUCCEEDED(hr) && files) TestProfilePins();
+    if (SUCCEEDED(hr)) TestUserList();
     if (g_files.root[0]) Prepared("files: private folder removed", DeleteTree(g_files.root));
     if (SUCCEEDED(hr)) CoUninitialize();
     printf("Pin tests: %d checks, %d failure(s).\n", g_checks, g_failures);

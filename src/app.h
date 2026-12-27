@@ -13,6 +13,8 @@
  *                       session changes waiting for the profile each time its Claude
  *                       closes, and opens it again after a Claude update (pid: the
  *                       Claude process just started for it)
+ *   --notification      started by Windows for a click on one of Claude's notifications:
+ *                       the window that showed it comes forward, not the main profile
  *   --uninstall         the uninstall dialog (Apps & features entry)
  */
 #ifndef CLAUDE_DESKTOP_PROFILES_MANAGER_APP_H
@@ -92,14 +94,17 @@ C_ASSERT(MAX_PROFILES <= 32);   /* sets of profiles are DWORD bit masks */
 #define PALETTE_SIZE       8
 #define SESSION_TITLE_CCH  256
 #define SESSION_ID_CCH     64
+#define LOCAL_ID_PREFIX    L"local_"   /* a session entry's own id: local_<uuid> */
+#define SCRATCH_DIR        L"scratch-workspaces"   /* in a profile's data folder: its sessions without a folder work there */
 
 /* ------------------------------------------------------------------ types */
 
 typedef struct Profile {
     WCHAR folder[FOLDER_CCH];  /* "Claude" (stock) or "Claude-<name>": the stable id */
     WCHAR name[LABEL_CCH];     /* display name, editable */
-    WCHAR dataDir[MAX_PATH];   /* %APPDATA%\<folder>, as Claude sees it */
+    WCHAR dataDir[MAX_PATH];   /* the folder its Claude runs on, as Claude sees it: %APPDATA%\<folder>, or Main's moved one */
     WCHAR storageDir[MAX_PATH]; /* file access outside the package; empty when unresolved */
+    WCHAR movedFrom[MAX_PATH]; /* %APPDATA%\Claude, which older sessions name, once Claude keeps Main elsewhere; else empty */
     int   color;               /* palette index */
     BOOL  isStock;             /* the folder the regular Claude icon opens */
     BOOL  running;
@@ -125,12 +130,20 @@ typedef struct ClaudePackage {
 typedef enum RouteReason {
     ROUTE_NOTHING_RUNNING,  /* start the default profile */
     ROUTE_ONLY_ONE,
+    ROUTE_SESSION,          /* the profile that lists the link's session */
+    ROUTE_SIGNED_OUT,       /* the window waiting for a sign-in */
     ROUTE_SIGNIN,           /* the window that opened the browser */
     ROUTE_BROADCAST,        /* sign-in link no window claims: every window checks it */
     ROUTE_LAST_USED,        /* topmost Claude window */
     ROUTE_DEFAULT,
     ROUTE_FIRST
 } RouteReason;
+
+typedef enum LinkKind {        /* what a claude:// link is for */
+    LINK_PAGE,                 /* a page, a session, a prompt */
+    LINK_BROWSER_SIGN_IN,      /* the return of a sign-in a window started in the browser: for that window */
+    LINK_EMAILED_SIGN_IN       /* the sign-in link of an e-mail: any window would take it */
+} LinkKind;
 
 typedef struct LinkInfo {
     WCHAR target[MAX_PATH];
@@ -163,7 +176,8 @@ BOOL         Core_ValidateNewName(const WCHAR *raw, WCHAR *name, size_t nameCch,
 BOOL         Core_ValidateLabel(const WCHAR *raw, WCHAR *label, size_t cch, const WCHAR **error);
 BOOL         Core_IsProfileFolder(const WCHAR *folder);
 BOOL         Core_SanitizeUrl(const WCHAR *in, WCHAR *out, size_t cch);
-BOOL         Core_IsSignInUrl(const WCHAR *url);
+LinkKind     Core_LinkKind(const WCHAR *url);
+BOOL         Core_LinkSession(const WCHAR *url, WCHAR *id, size_t cch);
 BOOL         Core_BuildLaunchArgs(const WCHAR *dataDir, const WCHAR *url, WCHAR *out, size_t cch);
 BOOL         Core_LatestSignInStart(const char *text, size_t len, SYSTEMTIME *latest);
 BOOL         Core_LastQuit(const char *text, size_t len, SYSTEMTIME *when, BOOL *forUpdate);
@@ -173,8 +187,7 @@ int          Core_SelectTargets(int count, const ULONGLONG *signInTicks, ULONGLO
 BOOL         Core_ArgsSelectProfile(const WCHAR *args, const WCHAR *folder);
 BOOL         Core_ArgsReferenceDir(const WCHAR *args, const WCHAR *dir);
 BOOL         Core_NamesClaudePackage(const WCHAR *text);
-BOOL         Core_LinkOpensProfile(const LinkInfo *link, const WCHAR *folder,
-                                   const WCHAR *dataDir, BOOL isStock);
+BOOL         Core_LinkOpensProfile(const LinkInfo *link, const Profile *profile);
 BOOL         Core_IsOurExe(const WCHAR *path);
 BOOL         Core_EqualsI(const WCHAR *a, const WCHAR *b);
 size_t       Core_TrimmedPathLength(const WCHAR *path);
@@ -187,6 +200,7 @@ void         Core_ProfileAumid(const WCHAR *folder, WCHAR *out, size_t cch);
 void         Core_ShortcutFileName(const WCHAR *label, int copyNumber, WCHAR *out, size_t cch);
 ULONGLONG    Core_SystemTimeTicks(const SYSTEMTIME *st);
 BOOL         Core_PathUnder(const WCHAR *path, const WCHAR *dir);
+BOOL         Core_InProfile(const Profile *p, const WCHAR *path);
 BOOL         Core_ProfileFilePath(const Profile *p, const WCHAR *path, WCHAR *out, size_t cch);
 BOOL         Core_PackageCachePath(const WCHAR *localAppData, const WCHAR *family, const WCHAR *area, const WCHAR *name,
                                    WCHAR *out, size_t cch);
@@ -203,6 +217,8 @@ BOOL         Core_IsUuid(const WCHAR *id);
 BOOL         Core_ResumeLink(const WCHAR *sessionId, WCHAR *out, size_t cch);
 void         Core_ScratchName(const SYSTEMTIME *day, DWORD random, WCHAR *out, size_t cch);
 BOOL         Core_ScratchDirFor(const WCHAR *dataDir, const WCHAR *entriesDir, WCHAR *out, size_t cch);
+BOOL         Core_InScratchArea(const Profile *p, const WCHAR *path);
+BOOL         Core_ShortTempName(const WCHAR *sessionId, WCHAR *out, size_t cch);
 size_t       Core_ReplaceChunk(const char *in, size_t len, const CoreSwap *swaps, int count, BOOL last, char *out, size_t *used);
 BOOL         Core_PendingFormat(const PendingEdit *edit, WCHAR *out, size_t cch);
 BOOL         Core_PendingParse(const WCHAR *line, PendingEdit *edit);
@@ -254,6 +270,8 @@ HANDLE    Util_FindFiles(const WCHAR *dir, const WCHAR *pattern, WIN32_FIND_DATA
 
 /* -------------------------------------------------------------- claude.c */
 
+#define CLAUDE_BEING_UPDATED HRESULT_FROM_WIN32(ERROR_PACKAGE_UPDATING)   /* Claude_Launch: Windows is replacing its package */
+
 BOOL    Claude_FindPackage(ClaudePackage *pkg);
 HRESULT Claude_Launch(const ClaudePackage *pkg, const Profile *profile, const WCHAR *url,
                       DWORD *pid, BOOL *withIdentity);
@@ -261,13 +279,17 @@ void    Claude_UpdateRunning(ProfileList *list);
 void    Claude_RefreshRunning(Profile *profile);
 BOOL    Claude_IsRunning(const Profile *profile);
 BOOL    Claude_LastSignInStart(const ClaudePackage *pkg, const Profile *profile, ULONGLONG *ticks);
+BOOL    Claude_IsSignedOut(const Profile *profile);
 BOOL    Claude_ClosedForUpdate(const ClaudePackage *pkg, const Profile *profile);
 int     Claude_TopmostProfile(const ProfileList *list);
+#define CLAUDE_IDENTITY_CCH 128
+BOOL    Claude_Identity(int index, WCHAR *out, size_t cch);   /* an AppUserModelID Claude runs under; FALSE past the last */
 
 /* ------------------------------------------------------------ profiles.c */
 
 void         Profiles_Load(ProfileList *list, const ClaudePackage *pkg);
 BOOL         Profiles_ResolveStorage(Profile *p, const WCHAR *localAppData, const WCHAR *family);
+void         Profiles_ShownFolder(const Profile *p, WCHAR *out, size_t cch);
 int          Profiles_Find(const ProfileList *list, const WCHAR *folder);
 int          Profiles_DefaultIndex(const ProfileList *list);
 BOOL         Profiles_Create(const WCHAR *name, int color, WCHAR *folder, size_t folderCch, WCHAR *error, size_t errorCch);
@@ -350,6 +372,7 @@ typedef struct TaskbarPin_ValueIO {   /* the pin list's values: the user's, or a
     LSTATUS (*read)(void *context, const WCHAR *name, DWORD *type, BYTE *data, DWORD *bytes);
     LSTATUS (*write)(void *context, const WCHAR *name, DWORD type, const BYTE *data, DWORD bytes);
     LSTATUS (*erase)(void *context, const WCHAR *name);
+    int     (*countPins)(void *context);   /* the pins Windows reads in it, -1 unknown; or NULL */
 } TaskbarPin_ValueIO;
 typedef struct TaskbarPin_CommitResult {
     BOOL listCommitted;
@@ -361,6 +384,12 @@ typedef struct TaskbarPin_Value {
     DWORD type, bytes;
     BYTE *data;
 } TaskbarPin_Value;
+typedef struct TaskbarPin_NewValues {   /* what an edit writes; NULL: a value that stays as it is */
+    const BYTE *list, *records;
+    size_t      listLen, recordsLen;
+    BOOL        entriesLeave;   /* the new list has fewer entries */
+    int         pins;           /* how many of them Windows must read then, -1: not checked */
+} TaskbarPin_NewValues;
 #define TASKBAR_PIN_NONE ((size_t)-1)
 typedef struct TaskbarPin_Merge {
     size_t rank;        /* the entry's index in the new list */
@@ -378,9 +407,9 @@ typedef struct TaskbarPin_Addition {
     DWORD        obsoleteShortcutCount;
 } TaskbarPin_Addition;
 BOOL    TaskbarPin_RegistryValues(HKEY key, TaskbarPin_ValueIO *io);
-HRESULT TaskbarPin_CommitPrepared(const TaskbarPin_ValueIO *io, const TaskbarPin_Value *base,
-                                  const BYTE *list, size_t listLen,
-                                  const BYTE *records, size_t recordsLen, BOOL writeRecords, TaskbarPin_CommitResult *result);
+HRESULT TaskbarPin_CommitPrepared(const TaskbarPin_ValueIO *io, const TaskbarPin_Value *base, const TaskbarPin_NewValues *values,
+                                  TaskbarPin_CommitResult *result);
+BOOL    TaskbarPin_CountPins(int *read, int *entries, int *retired);
 HRESULT TaskbarPin_AddToList(const TaskbarPin_ValueIO *io, TaskbarPin_Addition *addition, TaskbarPin_CommitResult *result);
 HRESULT TaskbarPin_RepairList(const TaskbarPin_ValueIO *io);
 HRESULT TaskbarPin_RemoveFromList(const TaskbarPin_ValueIO *io, WCHAR (*shortcuts)[MAX_PATH], DWORD shortcutCount);
@@ -411,6 +440,12 @@ BOOL            Handler_Register(const WCHAR *exe);
 UserChoiceState Handler_UserChoice(void);
 BOOL            Handler_AskUser(void);
 void            Handler_Unregister(void);
+
+/* -------------------------------------------------------------- notify.c */
+
+BOOL Notify_Register(const WCHAR *exe);
+void Notify_Unregister(void);
+int  Notify_Serve(void);
 
 /* -------------------------------------------------------------- taskbar.c */
 
@@ -498,6 +533,7 @@ DWORD        SessionStore_RunningNow(const ProfileList *profiles, const WCHAR *s
 BOOL         SessionStore_ClaudeCodePath(const WCHAR *sub, WCHAR *out, size_t cch);
 BOOL         SessionStore_ProjectsDir(WCHAR *out, size_t cch);
 BOOL         SessionStore_SessionsDir(const Profile *p, WCHAR *out, size_t cch);
+BOOL         SessionStore_HasSession(const Profile *p, const WCHAR *localId);
 BOOL         SessionStore_WorkingDir(const SessionSet *set, const WCHAR *cwd, WCHAR *out, size_t cch);
 BOOL         SessionStore_WatchDir(const Profile *p, WCHAR *out, size_t cch);
 BOOL         SessionStore_PendingPath(const Profile *p, WCHAR *out, size_t cch);
@@ -683,6 +719,7 @@ INT_PTR  Ui_Dialog(HWND owner, int id, DLGPROC proc, LPARAM param);   /* every d
 
 int     Router_Run(const WCHAR *rawUrl);
 int     Launcher_Run(const WCHAR *folder);
+BOOL    Launcher_Start(const Profile *p);
 HRESULT Launcher_Open(const ClaudePackage *pkg, const Profile *p, const WCHAR *url, DWORD *pid, BOOL *identity);
 typedef enum GuiStart { GUI_MANAGER, GUI_SET_UP_LINKS, GUI_UNINSTALL } GuiStart;
 int     Gui_Run(GuiStart start);

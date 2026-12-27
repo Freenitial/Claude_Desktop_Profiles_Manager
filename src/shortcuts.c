@@ -663,7 +663,7 @@ static BOOL DesktopVisitor(const WCHAR *path, const LinkInfo *info, void *contex
 {
     DesktopSearch *search = (DesktopSearch *)context;
     (void)path;
-    search->found = Core_LinkOpensProfile(info, search->profile->folder, search->profile->dataDir, search->profile->isStock);
+    search->found = Core_LinkOpensProfile(info, search->profile);
     return !search->found;
 }
 

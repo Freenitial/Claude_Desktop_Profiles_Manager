@@ -152,7 +152,7 @@ static void UpdateRow(int i)
     ListView_SetItemText(g_manager.list, i, 0, (LPWSTR)p->name);
     ListView_SetItemText(g_manager.list, i, 1,
                          (LPWSTR)TR(Theme_ProfileRole(p->isStock, Core_EqualsI(p->folder, g_manager.profiles.defaultFolder))));
-    StringCchPrintfW(text, ARRAYSIZE(text), L"%%APPDATA%%\\%s", p->folder);
+    Profiles_ShownFolder(p, text, ARRAYSIZE(text));
     ListView_SetItemText(g_manager.list, i, 2, text);
 }
 
@@ -498,6 +498,15 @@ static void Refresh(BOOL rescanPackage)
     UpdateStatus();
 }
 
+/* Claude was installed, updated or removed since it was last looked for:
+ * Windows can tell of an update before it is there to be found. */
+static BOOL PackageChanged(void)
+{
+    ClaudePackage now;
+    Claude_FindPackage(&now);
+    return !Core_EqualsI(now.fullName, g_manager.pkg.fullName);
+}
+
 /* What changed shows at once, before work that keeps the window from
  * painting meanwhile: shortcuts and pins take about a second to write. */
 static void ShowChanges(void)
@@ -598,7 +607,8 @@ static BOOL ValidateProfileDialog(HWND dialog, ProfileDialog *state, BOOL showEr
         StringCchPrintfW(info, ARRAYSIZE(info), TR(L"Its data will be kept in %%APPDATA%%\\%s."), ok ? folder : placeholder);
     } else {
         ok = Core_ValidateLabel(raw, clean, ARRAYSIZE(clean), &error);
-        StringCchPrintfW(info, ARRAYSIZE(info), TR(L"Data folder: %%APPDATA%%\\%s%s"), state->existing->folder,
+        Profiles_ShownFolder(state->existing, dir, ARRAYSIZE(dir));
+        StringCchPrintfW(info, ARRAYSIZE(info), TR(L"Data folder: %s%s"), dir,
                          state->existing->isStock ? TR(L"\nThe regular Claude icon opens this profile.") : L"");
     }
     /* The error takes the place of the folder line while there is one. */
@@ -832,6 +842,10 @@ static void OpenProfile(const Profile *profile)
         return;
     }
     hr = Launcher_Open(&g_manager.pkg, &p, NULL, NULL, &identity);
+    if (hr == CLAUDE_BEING_UPDATED && Launcher_Start(&p)) {
+        Util_Log(L"%s opens once Claude is updated", p.folder);
+        return;
+    }
     if (FAILED(hr)) {
         Ui_Message(g_manager.dlg, MB_ICONERROR, TR(L"Claude could not be started (error 0x%08lX)."), (unsigned long)hr);
         return;
@@ -1718,7 +1732,7 @@ static INT_PTR CALLBACK MainProc(HWND dialog, UINT message, WPARAM wp, LPARAM lp
          * it refreshes what it changed. */
         if (LOWORD(wp) != WA_INACTIVE && g_manager.list && !StateChangesBlocked() && !OwnedBy((HWND)lp, dialog)) {
             g_manager.shortcutStateFolder[0] = 0;
-            Refresh(FALSE);
+            Refresh(PackageChanged());
             SessionsView_Reload();
             /* The dialog manager then gives the focus back to the control
              * that had it, which the refresh may just have hidden. */

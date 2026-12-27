@@ -53,14 +53,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR cmdLine, int s
     }
     command = argc >= 2 ? argv[1] : L"";
     argument = argc >= 3 ? argv[2] : NULL;
-    /* The watcher shows no window of its own: it skips the theme. */
-    if (!Core_EqualsI(command, L"--watch")) Theme_Init();
+    /* A watcher and a click's process show no window of their own: they skip the theme. */
+    if (!Core_EqualsI(command, L"--watch") && !Core_EqualsI(command, L"--notification")) Theme_Init();
     if (Core_EqualsI(command, L"--launch") && argument) {
         rc = Launcher_Run(argument);
     } else if (Core_EqualsI(command, L"--url")) {
         rc = Router_Run(argument ? argument : L"");
     } else if (Core_EqualsI(command, L"--install")) {
         rc = Install_Run(!(argument && Core_EqualsI(argument, L"--quiet"))) ? 0 : 1;
+    } else if (Core_EqualsI(command, L"--notification")) {
+        rc = Notify_Serve();
     } else if (Core_EqualsI(command, L"--uninstall")) {
         rc = Gui_Run(GUI_UNINSTALL);
     } else if (Core_EqualsI(command, L"--set-up-links")) {

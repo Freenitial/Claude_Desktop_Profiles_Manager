@@ -11,8 +11,8 @@
  * (title, star, folder, last activity, and the session's other
  * transcripts: the ones it went on from). A row here is one transcript, with
  * the entries of each profile that lists it. Claude only shows the entries of
- * the account signed in (config.json, lastKnownAccountUuid) and of its
- * current organization, taken as the one with the latest entry.
+ * the account signed in and of the organization in use there (config.json,
+ * lastKnownAccountUuid and lastActiveOrgUuid).
  *
  * Paths are kept as Claude writes them. They can be longer than MAX_PATH (a
  * long project folder name, a long user name): the file functions get them
@@ -29,11 +29,10 @@
 
 #define PENDING_MAX_BYTES           (1024u * 1024u)
 #define ENTRIES_DIR                 L"claude-code-sessions"
-#define SCRATCH_DIR                 L"scratch-workspaces"
+#define TASKS_DIR                   L"local-agent-mode-sessions"   /* Cowork's tasks, kept as the entries are */
 #define CLAUDE_CODE_ENVIRONMENT     L"ccd-environment-config.json"   /* Claude's settings for the Claude Code it starts */
 #define TRANSCRIPT_EXTENSION        L".jsonl"
 #define TRANSCRIPT_EXTENSION_LENGTH (ARRAYSIZE(TRANSCRIPT_EXTENSION) - 1)
-#define LOCAL_ID_PREFIX             L"local_"   /* an entry's own id: local_<uuid> */
 #define FIRST_CAPACITY              64    /* items a growing array starts with */
 #define INDEX_FIRST_SLOTS           128   /* the row index, kept at most half full, starts with these */
 #define TITLE_SOURCE_CCH            16    /* "user" or "auto" */
@@ -281,7 +280,7 @@ BOOL SessionStore_WorkingDir(const SessionSet *set, const WCHAR *cwd, WCHAR *out
     int p;
     for (p = 0; p < set->profiles.count; p++) {
         const Profile *profile = &set->profiles.items[p];
-        if (Core_PathUnder(cwd, profile->dataDir)) return Core_ProfileFilePath(profile, cwd, out, cch);
+        if (Core_InProfile(profile, cwd)) return Core_ProfileFilePath(profile, cwd, out, cch);
     }
     return SUCCEEDED(StringCchCopyW(out, cch, cwd));
 }
@@ -326,6 +325,12 @@ static BOOL NewestSubfolder(const WCHAR *dir, WCHAR *out, size_t cch, BOOL holds
     return found;
 }
 
+static BOOL FolderExists(const WCHAR *path)
+{
+    WCHAR extended[LONG_PATH_CCH];
+    return Util_ExtendedPath(path, extended, ARRAYSIZE(extended)) && Util_DirExists(extended);
+}
+
 /* A name that stays one folder down: no separator, no "." or "..". */
 static BOOL IsPlainFolderName(const WCHAR *name)
 {
@@ -337,28 +342,61 @@ static BOOL IsPlainFolderName(const WCHAR *name)
 }
 
 /* The folder holding the entries Claude shows for this profile: those of the
- * account config.json names (none when that account has no entries folder:
- * Claude does not show another account's entries), else, when no account is
- * named, those of the account with the latest entry. */
+ * account and the organization config.json names (none when there is no such
+ * folder: Claude shows no other's). A name it does not give is taken as the
+ * one with the latest entry. */
 static BOOL EntriesDir(const Profile *p, WCHAR *out, size_t cch, BOOL *signedIn, HANDLE cancel)
 {
-    WCHAR root[LONG_PATH_CCH], config[LONG_PATH_CCH], account[SESSION_ID_CCH], dir[LONG_PATH_CCH];
+    WCHAR root[LONG_PATH_CCH], config[LONG_PATH_CCH], account[SESSION_ID_CCH], organization[SESSION_ID_CCH], dir[LONG_PATH_CCH];
     DWORD length = 0;
     char *json;
-    account[0] = 0;
+    account[0] = organization[0] = 0;
     *signedIn = FALSE;
     if (!p->storageDir[0]) return FALSE;
     if (SUCCEEDED(StringCchPrintfW(config, ARRAYSIZE(config), L"%s\\" CLAUDE_APP_SETTINGS, p->storageDir)) &&
         (json = Util_ReadFile(config, SESSION_ENTRY_MAX_BYTES, FALSE, &length)) != NULL) {
         MemberString(json, length, "lastKnownAccountUuid", account, ARRAYSIZE(account));
+        MemberString(json, length, "lastActiveOrgUuid", organization, ARRAYSIZE(organization));
         HeapFree(GetProcessHeap(), 0, json);
     }
     *signedIn = account[0] != 0;
     if (!SessionStore_SessionsDir(p, root, ARRAYSIZE(root))) return FALSE;
-    if (account[0])
-        return IsPlainFolderName(account) && SUCCEEDED(StringCchPrintfW(dir, ARRAYSIZE(dir), L"%s\\%s", root, account)) &&
-               NewestSubfolder(dir, out, cch, FALSE, NULL, cancel);
-    return NewestSubfolder(root, out, cch, TRUE, NULL, cancel);
+    if (!account[0]) return NewestSubfolder(root, out, cch, TRUE, NULL, cancel);
+    if (!IsPlainFolderName(account) || FAILED(StringCchPrintfW(dir, ARRAYSIZE(dir), L"%s\\%s", root, account))) return FALSE;
+    if (!organization[0] || !IsPlainFolderName(organization)) return NewestSubfolder(dir, out, cch, FALSE, NULL, cancel);
+    return SUCCEEDED(StringCchPrintfW(out, cch, L"%s\\%s", dir, organization)) && FolderExists(out);
+}
+
+/* `file` is in one of the organization folders of `dir`
+ * (<account>\<organization>\<file>). */
+static BOOL HeldByAnyOrganization(const WCHAR *dir, const WCHAR *file, int depth)
+{
+    WCHAR child[LONG_PATH_CCH];
+    WIN32_FIND_DATAW found;
+    HANDLE find = Util_FindFiles(dir, depth ? L"*" : file, &found, depth > 0);
+    BOOL held = FALSE;
+    if (find == INVALID_HANDLE_VALUE) return FALSE;
+    if (!depth) held = TRUE;
+    else do {
+        if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && found.cFileName[0] != L'.' &&
+            SUCCEEDED(StringCchPrintfW(child, ARRAYSIZE(child), L"%s\\%s", dir, found.cFileName)))
+            held = HeldByAnyOrganization(child, file, depth - 1);
+    } while (!held && FindNextFileW(find, &found));
+    FindClose(find);
+    return held;
+}
+
+/* The profile has a session, or a Cowork task, of this own id
+ * (local_<...>), in any of its accounts and organizations. */
+BOOL SessionStore_HasSession(const Profile *p, const WCHAR *localId)
+{
+    static const WCHAR *const kinds[] = { ENTRIES_DIR, TASKS_DIR };
+    WCHAR dir[LONG_PATH_CCH], file[SESSION_ID_CCH + ARRAYSIZE(L".json")];
+    size_t i;
+    if (!p->storageDir[0] || !IsPlainFolderName(localId) || FAILED(StringCchPrintfW(file, ARRAYSIZE(file), L"%s.json", localId))) return FALSE;
+    for (i = 0; i < ARRAYSIZE(kinds); i++)
+        if (SUCCEEDED(StringCchPrintfW(dir, ARRAYSIZE(dir), L"%s\\%s", p->storageDir, kinds[i])) && HeldByAnyOrganization(dir, file, 2)) return TRUE;
+    return FALSE;
 }
 
 int SessionStore_FindRow(const SessionSet *set, const WCHAR *key)
@@ -460,23 +498,27 @@ static BOOL AddOtherTranscript(SessionSet *set, SessionEntry *entry, const WCHAR
 }
 
 /* The session's other transcripts, as Claude counts them: those it went on
- * from (priorCliSessionIds), the one before a /clear and one it took up
- * again when the session left the archive. Only UUIDs other than `own`
- * (the session's transcript): they name files. */
+ * from (priorCliSessionIds, the oldest of a long list in
+ * overflowCliSessionIds), those it gave up, the one before a /clear and one
+ * it took up again when the session left the archive. Only UUIDs other than
+ * `own` (the session's transcript): they name files. */
 static BOOL AddOtherTranscripts(SessionSet *set, SessionEntry *entry, const char *json, size_t length, const WCHAR *own)
 {
     static const char *const singleIds[] = { "preClearCliSessionId", "unarchivedCliSessionId" };
+    static const char *const lists[] = { "priorCliSessionIds", "overflowCliSessionIds", "givenUpCliSessionIds" };
     WCHAR id[SESSION_ID_CCH];
     const char *value;
-    size_t valueLength, at = 0;
+    size_t valueLength, at;
     int i;
     entry->firstOtherTranscript = set->otherTranscriptCount;
     entry->otherTranscriptCount = 0;
     for (i = 0; i < (int)ARRAYSIZE(singleIds); i++)
         if (MemberString(json, length, singleIds[i], id, ARRAYSIZE(id)) && !AddOtherTranscript(set, entry, id, own)) return FALSE;
-    if (Core_JsonMember(json, length, "priorCliSessionIds", &value, &valueLength))
-        while (NextArrayString(value, valueLength, &at, id, ARRAYSIZE(id)))
+    for (i = 0; i < (int)ARRAYSIZE(lists); i++) {
+        if (!Core_JsonMember(json, length, lists[i], &value, &valueLength)) continue;
+        for (at = 0; NextArrayString(value, valueLength, &at, id, ARRAYSIZE(id));)
             if (!AddOtherTranscript(set, entry, id, own)) return FALSE;
+    }
     return TRUE;
 }
 
@@ -1004,21 +1046,17 @@ static int __cdecl CompareGroupOrder(void *context, const void *a, const void *b
 static BOOL GroupRows(SessionSet *set, HANDLE cancel)
 {
     GroupOrder *order;
-    WCHAR (*scratch)[MAX_PATH];
     int r, p, representative = 0;
     BOOL ok = FALSE;
     if (!set->rowCount) return TRUE;
     order = (GroupOrder *)HeapAlloc(GetProcessHeap(), 0, (size_t)set->rowCount * sizeof *order);
-    scratch = (WCHAR (*)[MAX_PATH])HeapAlloc(GetProcessHeap(), 0, (size_t)max(set->profiles.count, 1) * sizeof *scratch);
-    if (!order || !scratch) goto done;
-    for (p = 0; p < set->profiles.count; p++)
-        if (FAILED(StringCchPrintfW(scratch[p], ARRAYSIZE(scratch[p]), L"%s\\" SCRATCH_DIR, set->profiles.items[p].dataDir))) scratch[p][0] = 0;
+    if (!order) goto done;
     for (r = 0; r < set->rowCount; r++) {
         if (Cancelled(cancel)) goto done;
         order[r].row = r;
         order[r].owner = -1;
         for (p = 0; p < set->profiles.count && order[r].owner < 0; p++)
-            if (scratch[p][0] && Core_PathUnder(set->rows[r].cwd, scratch[p])) order[r].owner = p;
+            if (Core_InScratchArea(&set->profiles.items[p], set->rows[r].cwd)) order[r].owner = p;
     }
     qsort_s(order, (size_t)set->rowCount, sizeof *order, CompareGroupOrder, set);
     for (r = 0; r < set->rowCount; r++) {
@@ -1043,7 +1081,6 @@ static BOOL GroupRows(SessionSet *set, HANDLE cancel)
     ok = TRUE;
 done:
     if (order) HeapFree(GetProcessHeap(), 0, order);
-    if (scratch) HeapFree(GetProcessHeap(), 0, scratch);
     return ok;
 }
 

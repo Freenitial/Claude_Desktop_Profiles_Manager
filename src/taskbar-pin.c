@@ -90,7 +90,7 @@ static BOOL OpensProfile(const WCHAR *lnk, const Profile *profile)
     LinkInfo info;
     if (!Shortcut_Read(lnk, &info)) return FALSE;
     NativeParsingPath(&info);
-    return Core_LinkOpensProfile(&info, profile->folder, profile->dataDir, profile->isStock);
+    return Core_LinkOpensProfile(&info, profile);
 }
 
 /* Every shortcut of the pins folder (free `pins->items`). FALSE when they
@@ -446,7 +446,7 @@ BOOL TaskbarPin_ListHasProfile(const BYTE *list, size_t len, const Profile *prof
                     ZeroMemory(&info, sizeof info);
                     if (SUCCEEDED(StringCchCopyW(info.parsing, ARRAYSIZE(info.parsing), name))) {
                         NativeParsingPath(&info);
-                        hit = Core_LinkOpensProfile(&info, profile->folder, profile->dataDir, TRUE);
+                        hit = Core_LinkOpensProfile(&info, profile);
                     }
                     CoTaskMemFree(name);
                 }
@@ -459,10 +459,18 @@ BOOL TaskbarPin_ListHasProfile(const BYTE *list, size_t len, const Profile *prof
     return FALSE;
 }
 
-static size_t CountEntries(const BYTE *list, size_t len)
+/* The entries of a list, the ones Windows retired (`*retired`, or NULL) included. */
+static size_t CountEntries(const BYTE *list, size_t len, size_t *retired)
 {
+    WCHAR appId[PIN_APPID_CCH];
     size_t pos = 0, n, count = 0;
+    BOOL removed;
+    if (retired) *retired = 0;
     while ((n = EntrySize(list, len, pos)) != 0) {
+        if (retired) {
+            ReadEntryState(list + pos, n, &removed, appId, ARRAYSIZE(appId));
+            if (removed) (*retired)++;
+        }
         pos += n;
         count++;
     }
@@ -747,8 +755,8 @@ HRESULT TaskbarPin_PrepareRecords(const BYTE *oldList, size_t oldLen, const BYTE
     *outLen = 0;
     if (!TaskbarPin_ValidateList(oldList, oldLen) || !TaskbarPin_ValidateList(newList, newLen))
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    oldCount = CountEntries(oldList, oldLen);
-    count = CountEntries(newList, newLen);
+    oldCount = CountEntries(oldList, oldLen, NULL);
+    count = CountEntries(newList, newLen, NULL);
     kept = oldCount;
     for (i = 0; dropped && i < oldCount; i++) if (dropped[i]) kept--;
     if (count < kept || (fresh != TASKBAR_PIN_NONE && fresh >= count)) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
@@ -844,27 +852,71 @@ static BOOL ValueMatches(const TaskbarPin_ValueIO *io, int index, const TaskbarP
     return same;
 }
 
+static LSTATUS WriteValue(const TaskbarPin_ValueIO *io, int index, const TaskbarPin_Value *value)
+{
+    return io->write(io->context, kPinValues[index], value->type, value->data, value->bytes);
+}
+
+/* A value to write, none for a NULL `data`. */
+static void SetPrepared(TaskbarPin_Value *value, DWORD type, const void *data, size_t bytes)
+{
+    value->exists = data != NULL;
+    value->type = type;
+    value->bytes = (DWORD)bytes;
+    value->data = (BYTE *)data;
+}
+
+/* The value as it was before: TRUE when it is so again. */
+static BOOL PutBack(const TaskbarPin_ValueIO *io, int index, const TaskbarPin_Value *old, TaskbarPin_CommitResult *result)
+{
+    LSTATUS rc = RestoreValue(io, index, old);
+    NoteRollback(result, rc);
+    return rc == ERROR_SUCCESS || ValueMatches(io, index, old);
+}
+
+/* The list and its records as they were, the last one written first
+ * (`order`), so that no entry is without a record meanwhile. A value that
+ * stays keeps the other one, which fits it. */
+static void PutBackPair(const TaskbarPin_ValueIO *io, const int order[2], const TaskbarPin_Value *old, const TaskbarPin_Value *prepared,
+                        const BOOL *attempted, TaskbarPin_CommitResult *result)
+{
+    const int first = order[0], last = order[1];
+    BOOL back[2];
+    back[last] = !attempted[last] || PutBack(io, last, &old[last], result);
+    back[first] = !attempted[first] || (back[last] && PutBack(io, first, &old[first], result));
+    if (back[last] && !back[first] && attempted[last] && ValueMatches(io, first, &prepared[first])) {
+        LSTATUS rc = WriteValue(io, last, &prepared[last]);
+        NoteRollback(result, rc);
+        back[last] = rc != ERROR_SUCCESS;
+    }
+    result->listCommitted = !back[VALUE_PIN_LIST];
+}
+
 /* The caller holds the taskbar's lock; `base` is the list and its records as
  * the new values were prepared from: when either changed since, nothing is
- * written (E_CHANGED_STATE), nor over a list of another form. The records go
- * first and the change counter last, as the taskbar writes them; a failed
- * write restores the pair in dependency order. */
-HRESULT TaskbarPin_CommitPrepared(const TaskbarPin_ValueIO *io, const TaskbarPin_Value *base,
-                                  const BYTE *list, size_t listLen,
-                                  const BYTE *records, size_t recordsLen, BOOL writeRecords, TaskbarPin_CommitResult *result)
+ * written (E_CHANGED_STATE), nor over a list of another form.
+ * Windows, changing a list that has fewer records than entries, empties them
+ * all and drops the pins at its next check: no entry may be without its record
+ * at any time, so the records go first, or last when entries leave the list.
+ * The change counter goes at the end, as the taskbar writes it. When a value
+ * cannot be written, or Windows does not read all the pins of the new list,
+ * what was written is put back. */
+HRESULT TaskbarPin_CommitPrepared(const TaskbarPin_ValueIO *io, const TaskbarPin_Value *base, const TaskbarPin_NewValues *values,
+                                  TaskbarPin_CommitResult *result)
 {
-    TaskbarPin_Value old[PIN_VALUE_COUNT];
-    BOOL attempted[PIN_VALUE_COUNT] = { FALSE, FALSE, FALSE, FALSE }, recordsWritten = FALSE, listRestored = TRUE;
+    TaskbarPin_Value old[PIN_VALUE_COUNT], prepared[PIN_VALUE_COUNT];
+    BOOL attempted[PIN_VALUE_COUNT] = { FALSE, FALSE, FALSE, FALSE };
     DWORD version = PIN_LIST_VERSION, changes = 0;
-    LSTATUS rc = ERROR_SUCCESS, restore;
+    LSTATUS rc = ERROR_SUCCESS;
     HRESULT hr = S_OK;
-    int i;
+    int i, order[PIN_VALUE_COUNT] = { VALUE_RECORDS, VALUE_PIN_LIST, VALUE_LIST_VERSION, VALUE_CHANGE_COUNT };
     TaskbarPin_CommitResult local;
     if (!result) result = &local;
     ZeroMemory(result, sizeof *result);
     ZeroMemory(old, sizeof old);
-    if (!io || !io->read || !io->write || !io->erase || !base || (!list && listLen) ||
-        (!records && recordsLen) || listLen > MAXDWORD || recordsLen > MAXDWORD) return E_INVALIDARG;
+    ZeroMemory(prepared, sizeof prepared);
+    if (!io || !io->read || !io->write || !io->erase || !base || !values || (!values->list && values->listLen) ||
+        (!values->records && values->recordsLen) || values->listLen > MAXDWORD || values->recordsLen > MAXDWORD) return E_INVALIDARG;
     for (i = 0; i < PIN_VALUE_COUNT; i++) {
         rc = SnapshotValue(io, kPinValues[i], &old[i]);
         if (rc != ERROR_SUCCESS) goto done;
@@ -879,50 +931,29 @@ HRESULT TaskbarPin_CommitPrepared(const TaskbarPin_ValueIO *io, const TaskbarPin
         goto done;
     }
     changes++;
-    if (writeRecords) {
-        attempted[VALUE_RECORDS] = TRUE;
-        rc = io->write(io->context, kPinValues[VALUE_RECORDS], REG_BINARY, records, (DWORD)recordsLen);
-        if (rc != ERROR_SUCCESS) goto rollback;
-        recordsWritten = TRUE;
+    SetPrepared(&prepared[VALUE_PIN_LIST], REG_BINARY, values->list, values->listLen);
+    SetPrepared(&prepared[VALUE_RECORDS], REG_BINARY, values->records, values->recordsLen);
+    SetPrepared(&prepared[VALUE_LIST_VERSION], REG_DWORD, &version, sizeof version);
+    SetPrepared(&prepared[VALUE_CHANGE_COUNT], REG_DWORD, &changes, sizeof changes);
+    if (values->entriesLeave) {
+        order[0] = VALUE_PIN_LIST;
+        order[1] = VALUE_RECORDS;
     }
-    if (list) {
-        attempted[VALUE_PIN_LIST] = TRUE;
-        rc = io->write(io->context, kPinValues[VALUE_PIN_LIST], REG_BINARY, list, (DWORD)listLen);
-        if (rc != ERROR_SUCCESS) goto rollback;
-        result->listCommitted = TRUE;
+    for (i = 0; i < PIN_VALUE_COUNT && rc == ERROR_SUCCESS; i++) {
+        if (!prepared[order[i]].exists) continue;
+        attempted[order[i]] = TRUE;
+        rc = WriteValue(io, order[i], &prepared[order[i]]);
     }
-    attempted[VALUE_LIST_VERSION] = TRUE;
-    rc = io->write(io->context, kPinValues[VALUE_LIST_VERSION], REG_DWORD, (const BYTE *)&version, sizeof version);
-    if (rc != ERROR_SUCCESS) goto rollback;
-    attempted[VALUE_CHANGE_COUNT] = TRUE;
-    rc = io->write(io->context, kPinValues[VALUE_CHANGE_COUNT], REG_DWORD, (const BYTE *)&changes, sizeof changes);
-    if (rc == ERROR_SUCCESS) goto done;
-rollback:
+    if (rc == ERROR_SUCCESS && values->pins >= 0 && io->countPins) {
+        int pins = io->countPins(io->context);
+        if (pins >= 0 && pins < values->pins) rc = ERROR_INVALID_DATA;
+    }
+    if (rc == ERROR_SUCCESS) {
+        result->listCommitted = attempted[VALUE_PIN_LIST];
+        goto done;
+    }
     for (i = VALUE_CHANGE_COUNT; i >= VALUE_LIST_VERSION; i--) if (attempted[i]) NoteRollback(result, RestoreValue(io, i, &old[i]));
-    if (attempted[VALUE_PIN_LIST]) {
-        restore = RestoreValue(io, VALUE_PIN_LIST, &old[VALUE_PIN_LIST]);
-        NoteRollback(result, restore);
-        listRestored = restore == ERROR_SUCCESS || ValueMatches(io, VALUE_PIN_LIST, &old[VALUE_PIN_LIST]);
-        result->listCommitted = !listRestored;
-    }
-    if (attempted[VALUE_RECORDS] && listRestored) {
-        restore = RestoreValue(io, VALUE_RECORDS, &old[VALUE_RECORDS]);
-        NoteRollback(result, restore);
-        if (restore != ERROR_SUCCESS && recordsWritten && list) {
-            TaskbarPin_Value prepared;
-            prepared.exists = TRUE;
-            prepared.type = REG_BINARY;
-            prepared.bytes = (DWORD)recordsLen;
-            prepared.data = (BYTE *)records;
-            /* The new records stayed: the new list goes back with them, and a
-             * newly referenced shortcut must remain on disk. */
-            if (ValueMatches(io, VALUE_RECORDS, &prepared)) {
-                restore = io->write(io->context, kPinValues[VALUE_PIN_LIST], REG_BINARY, list, (DWORD)listLen);
-                NoteRollback(result, restore);
-                result->listCommitted = restore == ERROR_SUCCESS;
-            }
-        }
-    }
+    PutBackPair(io, order, old, prepared, attempted, result);
     result->uncertain = result->rollbackError != ERROR_SUCCESS;
 done:
     for (i = 0; i < PIN_VALUE_COUNT; i++) FreeMemory(old[i].data);
@@ -938,10 +969,31 @@ done:
 typedef BYTE *(*PinListEdit)(const BYTE *list, size_t len, size_t *newLen, BOOL *dropped, size_t *fresh,
                              void *context, HRESULT *hr);
 
+/* How many pins Windows must read once `values` are written; -1 when that says
+ * nothing, as Windows does not count the pins of the list it has now like
+ * here. FALSE when it reads more of them than there are entries: that list has
+ * another form. */
+static BOOL ExpectedPins(const TaskbarPin_ValueIO *io, const BYTE *list, size_t len, TaskbarPin_NewValues *values)
+{
+    const int read = io->countPins ? io->countPins(io->context) : -1;
+    size_t retired, entries = CountEntries(list, len, &retired);
+    values->pins = -1;
+    if (read > (int)entries) {
+        Util_Log(L"the taskbar's pin list has a form not known here: %d pins for Windows, %d entries", read, (int)entries);
+        return FALSE;
+    }
+    if (read == (int)(entries - retired)) {
+        if (values->list) entries = CountEntries(values->list, values->listLen, &retired);
+        values->pins = (int)(entries - retired);
+    }
+    return TRUE;
+}
+
 /* One read, edit and write of the pin list. */
 static HRESULT EditPinListOnce(const TaskbarPin_ValueIO *io, PinListEdit edit, void *context, TaskbarPin_CommitResult *result)
 {
     TaskbarPin_Value base[2];
+    TaskbarPin_NewValues values;
     BYTE *list = NULL, *changed = NULL, *records = NULL;
     BOOL *dropped = NULL, recordsChanged;
     DWORD len = 0;
@@ -965,7 +1017,7 @@ static HRESULT EditPinListOnce(const TaskbarPin_ValueIO *io, PinListEdit edit, v
         list[0] = LIST_END;
         len = 1;
     }
-    dropped = (BOOL *)AllocateZeroed((CountEntries(list, len) + 1) * sizeof *dropped);
+    dropped = (BOOL *)AllocateZeroed((CountEntries(list, len, NULL) + 1) * sizeof *dropped);
     if (!dropped) {
         hr = E_OUTOFMEMORY;
         goto done;
@@ -987,7 +1039,17 @@ static HRESULT EditPinListOnce(const TaskbarPin_ValueIO *io, PinListEdit edit, v
         hr = S_FALSE;
         goto done;
     }
-    hr = TaskbarPin_CommitPrepared(io, base, changed, changed ? newLen : 0, records, recordsLen, recordsChanged, result);
+    ZeroMemory(&values, sizeof values);
+    if (changed) {
+        values.list = changed;
+        values.listLen = newLen;
+        values.entriesLeave = CountEntries(changed, newLen, NULL) < CountEntries(list, len, NULL);
+    }
+    if (recordsChanged) {
+        values.records = records;
+        values.recordsLen = recordsLen;
+    }
+    hr = ExpectedPins(io, list, len, &values) ? TaskbarPin_CommitPrepared(io, base, &values, result) : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 done:
     FreeMemory(base[VALUE_PIN_LIST].data);
     FreeMemory(base[VALUE_RECORDS].data);
@@ -1014,6 +1076,53 @@ static HRESULT EditPinList(const TaskbarPin_ValueIO *io, PinListEdit edit, void 
     return hr;
 }
 
+/* Windows' own reader of the current user's pin list. */
+static const CLSID kPinnedListClass = { 0x90AA3A4E, 0x1CBA, 0x4233, { 0xB8, 0xBB, 0x53, 0x57, 0x73, 0xD4, 0x84, 0x49 } };
+static const IID kPinnedListInterface = { 0x0DD79AE2, 0xD156, 0x45D4, { 0x9E, 0xEB, 0x3B, 0x54, 0x97, 0x69, 0xE9, 0x40 } };
+typedef struct PinnedList { const struct PinnedListVtbl *lpVtbl; } PinnedList;
+typedef struct PinnedListVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(PinnedList *This, REFIID iid, void **out);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(PinnedList *This);
+    ULONG   (STDMETHODCALLTYPE *Release)(PinnedList *This);
+    HRESULT (STDMETHODCALLTYPE *EnumObjects)(PinnedList *This, IEnumFullIDList **pins);
+} PinnedListVtbl;
+
+/* How many pins Windows reads in the user's list, without the ones it
+ * retired; -1 when it does not tell. Reads only. */
+static int CountPinsWindowsReads(void *context)
+{
+    PinnedList *list = NULL;
+    IEnumFullIDList *pins = NULL;
+    PIDLIST_ABSOLUTE pidl = NULL;
+    int count = -1;
+    (void)context;
+    if (FAILED(CoCreateInstance(&kPinnedListClass, NULL, CLSCTX_INPROC_SERVER, &kPinnedListInterface, (void **)&list))) return -1;
+    if (list->lpVtbl->EnumObjects(list, &pins) == S_OK && pins) {
+        for (count = 0; IEnumFullIDList_Next(pins, 1, &pidl, NULL) == S_OK && pidl; count++) {
+            CoTaskMemFree(pidl);
+            pidl = NULL;
+        }
+        IEnumFullIDList_Release(pins);
+    }
+    list->lpVtbl->Release(list);
+    return count;
+}
+
+/* The user's list as Windows reads it and as it is read here: FALSE when one
+ * of the two cannot be read. */
+BOOL TaskbarPin_CountPins(int *read, int *entries, int *retired)
+{
+    BYTE *list;
+    DWORD len;
+    size_t retiredCount = 0;
+    if (!ReadPinList(&list, &len)) return FALSE;
+    *entries = (int)CountEntries(list, len, &retiredCount);
+    *retired = (int)retiredCount;
+    FreeMemory(list);
+    *read = CountPinsWindowsReads(NULL);
+    return *read >= 0;
+}
+
 /* The user's pin list edited under the taskbar's lock. Explorer holds it only
  * while it changes the list itself, so the wait is short. */
 static HRESULT EditTaskbarPinList(PinListEdit edit, void *context, TaskbarPin_CommitResult *result)
@@ -1037,10 +1146,13 @@ static HRESULT EditTaskbarPinList(PinListEdit edit, void *context, TaskbarPin_Co
     rc = RegOpenKeyExW(HKEY_CURRENT_USER, REG_TASKBAND, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
     if (rc != ERROR_SUCCESS) {
         hr = HRESULT_FROM_WIN32(rc);
+    } else if (!TaskbarPin_RegistryValues(key, &io)) {
+        hr = E_INVALIDARG;
     } else {
-        hr = TaskbarPin_RegistryValues(key, &io) ? EditPinList(&io, edit, context, result) : E_INVALIDARG;
-        RegCloseKey(key);
+        io.countPins = CountPinsWindowsReads;
+        hr = EditPinList(&io, edit, context, result);
     }
+    if (key) RegCloseKey(key);
     ReleaseMutex(lock);
     CloseHandle(lock);
     return hr;
@@ -1065,7 +1177,7 @@ HRESULT TaskbarPin_MergeEntry(const BYTE *list, size_t len, const BYTE *entry, s
     if (!TaskbarPin_ValidateList(list, len) || !aumid || !LastIdListItem(entry, entrySize, &lastCb) ||
         !ParseEntryState(entry, entrySize, &removed, found, ARRAYSIZE(found)) || removed)
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    count = CountEntries(list, len);
+    count = CountEntries(list, len, NULL);
     kind = (BYTE *)AllocateZeroed(count + 1);
     if (!kind) return E_OUTOFMEMORY;
     for (pos = 0, index = 0; (n = EntrySize(list, len, pos)) != 0; pos += n, index++) {

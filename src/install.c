@@ -254,7 +254,8 @@ static BOOL SetUninstallDword(const WCHAR *value, DWORD data)
            Util_RegSetDword(HKEY_CURRENT_USER, REG_UNINSTALL, value, data);
 }
 
-/* The Apps & features entry, the claude:// handler and the install path.
+/* The Apps & features entry, the claude:// handler, the clicks on Claude's
+ * notifications and the install path.
  * Values already right are not written again: the manager watches REG_ROOT. */
 static BOOL RegisterAll(const WCHAR *exe, const WCHAR *dir)
 {
@@ -270,7 +271,7 @@ static BOOL RegisterAll(const WCHAR *exe, const WCHAR *dir)
            SetUninstallDword(L"NoModify", 1) &&
            SetUninstallDword(L"NoRepair", 1) &&
            SetUninstallDword(L"EstimatedSize", FileSizeKb(exe)) &&
-           Handler_Register(exe) &&
+           Handler_Register(exe) && Notify_Register(exe) &&
            Util_RegSetStringIfDifferent(HKEY_CURRENT_USER, REG_ROOT, L"InstallPath", exe, NULL);
 }
 
@@ -575,6 +576,7 @@ BOOL Install_Uninstall(HWND owner, const ProfileList *list, const BOOL *removeDa
         return FALSE;
     }
     Handler_Unregister();
+    Notify_Unregister();
     TaskbarPin_RemoveOurs();
     Shortcut_RemoveOurs(NULL);
     for (i = 0; i < list->count; i++) {

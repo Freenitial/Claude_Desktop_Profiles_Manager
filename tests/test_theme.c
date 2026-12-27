@@ -646,9 +646,10 @@ static BOOL CaptureListSurface(HWND host, HWND list, Canvas *canvas)
     return copied;
 }
 
-/* Each interior divider of the header, in the host's canvas, stands out
- * from the header there and the column line below it from its row. */
-static BOOL ProjectedColumnLines(const Canvas *canvas, HWND host, HWND list, int headerY, int rowY)
+/* Each interior divider of the table, in the host's canvas, stands out at
+ * both heights, on the same column of pixels; `alike`: with the same pixels
+ * around it. */
+static BOOL ProjectedColumnLines(const Canvas *canvas, HWND host, HWND list, int upperY, int lowerY, BOOL alike)
 {
     HWND header = ListView_GetHeader(list);
     RECT viewport;
@@ -662,15 +663,19 @@ static BOOL ProjectedColumnLines(const Canvas *canvas, HWND host, HWND list, int
     }
     for (order = 0; order < last; order++) {
         RECT item;
-        int index = Header_OrderToIndex(header, order), x;
+        int index = Header_OrderToIndex(header, order), x, pixel;
+        BOOL passed;
         if (!Header_GetItemRect(header, index, &item) || item.right <= item.left) continue;
         MapWindowPoints(header, host, (POINT *)&item, 2);
-        x = item.right - 2;
+        x = item.right - 1;
         if (x < viewport.left + 4 || x >= viewport.right - 2) continue;
         checked++;
-        if (!StandsOut(PixelAt(canvas, x, headerY), PixelAt(canvas, x - 3, headerY)) || !StandsOut(PixelAt(canvas, x, rowY), PixelAt(canvas, x - 3, rowY))) {
-            printf("        projected column=%d x=%d header=%06lx/%06lx body=%06lx/%06lx\n", index, x,
-                   PixelAt(canvas, x, headerY), PixelAt(canvas, x - 3, headerY), PixelAt(canvas, x, rowY), PixelAt(canvas, x - 3, rowY));
+        passed = StandsOut(PixelAt(canvas, x, upperY), PixelAt(canvas, x - 3, upperY)) && StandsOut(PixelAt(canvas, x, lowerY), PixelAt(canvas, x - 3, lowerY));
+        for (pixel = x - 3; alike && pixel <= x + 1; pixel++)
+            if (PixelAt(canvas, pixel, upperY) != PixelAt(canvas, pixel, lowerY)) passed = FALSE;
+        if (!passed) {
+            printf("        projected column=%d x=%d upper=%06lx/%06lx lower=%06lx/%06lx\n", index, x,
+                   PixelAt(canvas, x, upperY), PixelAt(canvas, x - 1, upperY), PixelAt(canvas, x, lowerY), PixelAt(canvas, x - 1, lowerY));
             aligned = FALSE;
         }
     }
@@ -773,9 +778,9 @@ static BOOL ClickHeaderDivider(HWND list, int column)
 
 /* A dark table ends at its last column's right edge in the surface's colors
  * (that boundary still resizes the column), and goes on past what shows when
- * it is wider; its header dividers fall on the rows' column lines; the
- * selected row keeps its fill. In a list and in a view, through column
- * changes, horizontal scrolling and focus. */
+ * it is wider; its header dividers fall on the rows' column lines, which go
+ * on the same under the last row; the selected row keeps its fill. In a list
+ * and in a view, through column changes, horizontal scrolling and focus. */
 static void TestTableEdges(void)
 {
     static const char *const kPhases[] = {
@@ -868,9 +873,11 @@ static void TestTableEdges(void)
                                    headerFill, PixelAt(&canvas, client.right - 1, selectedY), PixelAt(&canvas, client.right - 1, otherY), PixelAt(&canvas, client.right - 1, emptyY));
             }
             StringCchPrintfA(name, ARRAYSIZE(name), "table edges: a list %s %s has its header dividers on the rows' column lines", where, kPhases[phase]);
-            Check(name, ProjectedColumnLines(&canvas, host, list, headerY, selectedY));
+            Check(name, ProjectedColumnLines(&canvas, host, list, headerY, selectedY, FALSE));
+            StringCchPrintfA(name, ARRAYSIZE(name), "table edges: a list %s %s keeps its column lines the same under its last row", where, kPhases[phase]);
+            Check(name, ProjectedColumnLines(&canvas, host, list, otherY, emptyY, TRUE));
             StringCchPrintfA(name, ARRAYSIZE(name), "table edges: a list %s %s keeps the selected row's fill", where, kPhases[phase]);
-            CheckColor(name, Theme_Color(THEME_MAIN_BLUE), PixelAt(&canvas, client.left + (min(selected.right, width) - 2) / 2, selectedY));
+            CheckColor(name, Theme_Color(THEME_MAIN_BLUE), PixelAt(&canvas, client.left + min(selected.right, width) / 4, selectedY));   /* inside a column */
             CanvasClose(&canvas);
         }
         ShowWindow(host, SW_HIDE);

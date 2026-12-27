@@ -313,7 +313,8 @@ static void FillMock(HWND dialog, const LayoutFixture *fixture)
         SetDlgItemTextW(dialog, IDC_P_NAME, name);
         for (color = 0; color < PALETTE_SIZE; color++) SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)TR(g_ColorNames[color]));
         SendMessageW(combo, CB_SETCURSEL, 0, 0);
-        StringCchPrintfW(text, ARRAYSIZE(text), TR(L"Data folder: %%APPDATA%%\\%s%s"), L"Claude",
+        /* Main's, where Claude keeps it on a new installation: the longest. */
+        StringCchPrintfW(text, ARRAYSIZE(text), TR(L"Data folder: %s%s"), L"%LOCALAPPDATA%\\Claude-Data\\claude_pzs8sxrjxfjjc",
                          TR(L"\nThe regular Claude icon opens this profile."));
         SetDlgItemTextW(dialog, IDC_P_FOLDER, text);
         StringCchPrintfW(text, ARRAYSIZE(text), TR(L"Copy &settings from \x201C%s\x201D"), name);

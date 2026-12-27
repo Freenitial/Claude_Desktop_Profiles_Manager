@@ -43,13 +43,13 @@ static void TestLaunchArgs(void)
     Check("stock, no link -> no argument", Core_BuildLaunchArgs(NULL, NULL, out, ARRAYSIZE(out)));
     CheckStr("stock, no link", L"", out);
     Check("stock + link built", Core_BuildLaunchArgs(NULL, url, out, ARRAYSIZE(out)));
-    CheckStr("stock + link -> quoted link only", L"\"claude://login/google-auth?code=abc\"", out);
+    CheckStr("stock + link -> the link alone, quoted, after --", L"-- \"claude://login/google-auth?code=abc\"", out);
     Check("path with spaces built", Core_BuildLaunchArgs(spacey, NULL, out, ARRAYSIZE(out)));
     CheckStr("path with spaces stays one quoted token",
              L"--user-data-dir=\"C:\\Users\\John Doe\\AppData\\Roaming\\Claude-Client A\"", out);
     Check("path + link built", Core_BuildLaunchArgs(spacey, url, out, ARRAYSIZE(out)));
     CheckStr("path + link",
-             L"--user-data-dir=\"C:\\Users\\John Doe\\AppData\\Roaming\\Claude-Client A\" \"claude://login/google-auth?code=abc\"", out);
+             L"--user-data-dir=\"C:\\Users\\John Doe\\AppData\\Roaming\\Claude-Client A\" -- \"claude://login/google-auth?code=abc\"", out);
     Check("path with a trailing backslash built",
           Core_BuildLaunchArgs(L"C:\\Users\\me\\AppData\\Roaming\\Claude-Work\\", NULL, out, ARRAYSIZE(out)));
     CheckStr("trailing backslash cannot escape the closing quote",
@@ -108,18 +108,45 @@ static void TestSanitizeUrl(void)
     big[URL_CCH + 8] = 0;
     Check("overlong link refused", !Core_SanitizeUrl(big, out, ARRAYSIZE(out)));
 
-    Check("google callback is a sign-in link", Core_IsSignInUrl(L"claude://login/google-auth?code=x"));
-    Check("magic link is a sign-in link", Core_IsSignInUrl(L"claude://claude.ai/magic-link#abc"));
-    Check("SSO callback is a sign-in link", Core_IsSignInUrl(L"claude://sso/callback?x"));
+    Check("google callback is a browser sign-in", Core_LinkKind(L"claude://login/google-auth?code=x") == LINK_BROWSER_SIGN_IN);
+    Check("SSO callback is a browser sign-in", Core_LinkKind(L"claude://claude.ai/sso-callback?x") == LINK_BROWSER_SIGN_IN);
     /* Each marker alone, so none can be dropped unnoticed. */
-    Check("\"login\" alone makes a sign-in link", Core_IsSignInUrl(L"claude://login"));
-    Check("\"auth\" alone makes a sign-in link", Core_IsSignInUrl(L"claude://oauth2/x"));
-    Check("\"magic-link\" alone makes a sign-in link", Core_IsSignInUrl(L"claude://magic-link"));
-    Check("\"sso\" alone makes a sign-in link", Core_IsSignInUrl(L"claude://sso"));
-    Check("\"callback\" alone makes a sign-in link", Core_IsSignInUrl(L"claude://x/callback"));
-    Check("a chat link is not a sign-in link", !Core_IsSignInUrl(L"claude://claude.ai/new?q=hello"));
-    Check("sign-in words in the query do not count", !Core_IsSignInUrl(L"claude://claude.ai/new?q=espresso+author+login"));
-    Check("sign-in words in the fragment do not count", !Core_IsSignInUrl(L"claude://claude.ai/chat/1#oauth"));
+    Check("\"login\" alone makes a browser sign-in", Core_LinkKind(L"claude://login") == LINK_BROWSER_SIGN_IN);
+    Check("\"auth\" alone makes a browser sign-in", Core_LinkKind(L"claude://oauth2/x") == LINK_BROWSER_SIGN_IN);
+    Check("\"sso\" alone makes a browser sign-in", Core_LinkKind(L"claude://sso") == LINK_BROWSER_SIGN_IN);
+    Check("\"callback\" alone makes a browser sign-in", Core_LinkKind(L"claude://x/callback") == LINK_BROWSER_SIGN_IN);
+    Check("the link of a sign-in e-mail is told apart", Core_LinkKind(L"claude://claude.ai/magic-link#abc:def") == LINK_EMAILED_SIGN_IN);
+    Check("the return of a connector's sign-in is a page", Core_LinkKind(L"claude://claude.ai/mcp-auth-callback/sdk?code=x&state=y") == LINK_PAGE);
+    Check("a chat link is a page", Core_LinkKind(L"claude://claude.ai/new?q=hello") == LINK_PAGE);
+    Check("sign-in words in the query do not count", Core_LinkKind(L"claude://claude.ai/new?q=espresso+author+login+magic-link") == LINK_PAGE);
+    Check("sign-in words in the fragment do not count", Core_LinkKind(L"claude://claude.ai/chat/1#oauth") == LINK_PAGE);
+    Check("no link is a page", Core_LinkKind(NULL) == LINK_PAGE);
+}
+
+static void CheckLinkSession(const char *name, const WCHAR *url, const WCHAR *expected)
+{
+    WCHAR id[SESSION_ID_CCH] = L"";
+    BOOL found = Core_LinkSession(url, id, ARRAYSIZE(id));
+    Check(name, expected ? found && wcscmp(id, expected) == 0 : !found);
+}
+
+static void TestLinkSessions(void)
+{
+    static const WCHAR kId[] = L"local_5e8d2c71-9a3b-4f60-8d15-7c6b5a4e3d2f";
+    CheckLinkSession("session of a page link", L"claude://claude.ai/epitaxy/local_5e8d2c71-9a3b-4f60-8d15-7c6b5a4e3d2f", kId);
+    CheckLinkSession("session of a page link with a query", L"claude://claude.ai/epitaxy/local_5e8d2c71-9a3b-4f60-8d15-7c6b5a4e3d2f?source=x", kId);
+    CheckLinkSession("session of a code link", L"claude://code/local_5e8d2c71-9a3b-4f60-8d15-7c6b5a4e3d2f/diff", kId);
+    CheckLinkSession("session given as the parameter", L"claude://code/continue?session=local_5e8d2c71-9a3b-4f60-8d15-7c6b5a4e3d2f&source=x", kId);
+    CheckLinkSession("session given as a later parameter", L"claude://code/continue?source=x&session=local_5e8d2c71-9a3b-4f60-8d15-7c6b5a4e3d2f", kId);
+    CheckLinkSession("\"last\" is no session", L"claude://code/continue?session=last", NULL);
+    CheckLinkSession("a conversation to take in is no session of this PC", L"claude://resume?session=5e8d2c71-9a3b-4f60-8d15-7c6b5a4e3d2f", NULL);
+    CheckLinkSession("a session named in a prompt does not count", L"claude://code/new?q=local_5e8d2c71-9a3b-4f60-8d15-7c6b5a4e3d2f", NULL);
+    CheckLinkSession("a session named in the fragment does not count", L"claude://claude.ai/new#session=local_1", NULL);
+    CheckLinkSession("an id with another character is none", L"claude://claude.ai/epitaxy/local_3901..%2Fx", NULL);
+    CheckLinkSession("the prefix alone is no id", L"claude://claude.ai/epitaxy/local_", NULL);
+    CheckLinkSession("an id too long to be one is none", L"claude://code/local_aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffgggggggggg", NULL);
+    CheckLinkSession("a link without a session", L"claude://claude.ai/new", NULL);
+    CheckLinkSession("no link", NULL, NULL);
 }
 
 static void TestNames(void)
@@ -375,7 +402,16 @@ static void TestShortcuts(void)
     const WCHAR *work = L"C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work";
     const WCHAR *stock = L"C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude";
     LinkInfo li;
+    Profile stockProfile, workProfile;
     WCHAR out[MAX_PATH];
+
+    ZeroMemory(&stockProfile, sizeof stockProfile);
+    StringCchCopyW(stockProfile.folder, ARRAYSIZE(stockProfile.folder), L"Claude");
+    StringCchCopyW(stockProfile.dataDir, ARRAYSIZE(stockProfile.dataDir), stock);
+    stockProfile.isStock = TRUE;
+    ZeroMemory(&workProfile, sizeof workProfile);
+    StringCchCopyW(workProfile.folder, ARRAYSIZE(workProfile.folder), L"Claude-Work");
+    StringCchCopyW(workProfile.dataDir, ARRAYSIZE(workProfile.dataDir), work);
 
     Check("--launch quoted", Core_ArgsSelectProfile(L"--launch \"Claude-Work\"", L"Claude-Work"));
     Check("--launch unquoted", Core_ArgsSelectProfile(L"--launch Claude-Work", L"claude-work"));
@@ -395,29 +431,35 @@ static void TestShortcuts(void)
     ZeroMemory(&li, sizeof li);
     StringCchCopyW(li.target, ARRAYSIZE(li.target), L"C:\\Users\\x\\AppData\\Local\\Programs\\Claude Desktop Profiles Manager\\ClaudeDesktopProfilesManager.exe");
     StringCchCopyW(li.args, ARRAYSIZE(li.args), L"--launch \"Claude-Work\"");
-    Check("our shortcut opens Work", Core_LinkOpensProfile(&li, L"Claude-Work", work, FALSE));
-    Check("our Work shortcut does not open stock", !Core_LinkOpensProfile(&li, L"Claude", stock, TRUE));
+    Check("our shortcut opens Work", Core_LinkOpensProfile(&li, &workProfile));
+    Check("our Work shortcut does not open stock", !Core_LinkOpensProfile(&li, &stockProfile));
     li.args[0] = 0;
-    Check("our manager shortcut opens no profile", !Core_LinkOpensProfile(&li, L"Claude", stock, TRUE));
+    Check("our manager shortcut opens no profile", !Core_LinkOpensProfile(&li, &stockProfile));
 
     ZeroMemory(&li, sizeof li);
     StringCchCopyW(li.target, ARRAYSIZE(li.target), L"C:\\Program Files\\WindowsApps\\Claude_2.16120.0.0_x64__pzs8sxrjxfjjc\\app\\Claude.exe");
-    Check("plain Claude.exe shortcut opens stock", Core_LinkOpensProfile(&li, L"Claude", stock, TRUE));
-    Check("plain Claude.exe shortcut does not open Work", !Core_LinkOpensProfile(&li, L"Claude-Work", work, FALSE));
+    Check("plain Claude.exe shortcut opens stock", Core_LinkOpensProfile(&li, &stockProfile));
+    Check("plain Claude.exe shortcut does not open Work", !Core_LinkOpensProfile(&li, &workProfile));
     StringCchCopyW(li.args, ARRAYSIZE(li.args), L"--user-data-dir=\"C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work\"");
-    Check("Claude.exe --user-data-dir=Work opens Work", Core_LinkOpensProfile(&li, L"Claude-Work", work, FALSE));
-    Check("Claude.exe --user-data-dir=Work does not open stock", !Core_LinkOpensProfile(&li, L"Claude", stock, TRUE));
+    Check("Claude.exe --user-data-dir=Work opens Work", Core_LinkOpensProfile(&li, &workProfile));
+    Check("Claude.exe --user-data-dir=Work does not open stock", !Core_LinkOpensProfile(&li, &stockProfile));
+    StringCchCopyW(li.args, ARRAYSIZE(li.args), L"--user-data-dir=\"C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude\"");
+    Check("Claude.exe --user-data-dir=stock opens stock", Core_LinkOpensProfile(&li, &stockProfile));
+    StringCchCopyW(stockProfile.movedFrom, ARRAYSIZE(stockProfile.movedFrom), stock);
+    StringCchCopyW(stockProfile.dataDir, ARRAYSIZE(stockProfile.dataDir), L"C:\\Users\\Zo\x00EB Martin\\AppData\\Local\\Claude-Data\\claude_pzs8sxrjxfjjc");
+    Check("...also once its data has moved", Core_LinkOpensProfile(&li, &stockProfile));
+    Check("...and it still does not open Work", !Core_LinkOpensProfile(&li, &workProfile));
 
     ZeroMemory(&li, sizeof li);
     StringCchCopyW(li.parsing, ARRAYSIZE(li.parsing), L"::{4234D49B-0245-4DF3-B780-3893943456E1}\\Claude_pzs8sxrjxfjjc!Claude");
-    Check("Start-menu style Claude shortcut opens stock", Core_LinkOpensProfile(&li, L"Claude", stock, TRUE));
+    Check("Start-menu style Claude shortcut opens stock", Core_LinkOpensProfile(&li, &stockProfile));
     StringCchCopyW(li.parsing, ARRAYSIZE(li.parsing), L"::{4234D49B-0245-4DF3-B780-3893943456E1}\\Claude_pzs8sxrjxfjjc!SshAskpass");
-    Check("another app of the package is not Claude", !Core_LinkOpensProfile(&li, L"Claude", stock, TRUE));
+    Check("another app of the package is not Claude", !Core_LinkOpensProfile(&li, &stockProfile));
     StringCchCopyW(li.parsing, ARRAYSIZE(li.parsing), L"shell:AppsFolder\\AnthropicPBC.Claude_fnn82j28hfe8t!Claude");
-    Check("the Microsoft Store package's Claude opens stock", Core_LinkOpensProfile(&li, L"Claude", stock, TRUE));
-    Check("the Store package's Claude does not open Work", !Core_LinkOpensProfile(&li, L"Claude-Work", work, FALSE));
+    Check("the Microsoft Store package's Claude opens stock", Core_LinkOpensProfile(&li, &stockProfile));
+    Check("the Store package's Claude does not open Work", !Core_LinkOpensProfile(&li, &workProfile));
     StringCchCopyW(li.parsing, ARRAYSIZE(li.parsing), L"shell:AppsFolder\\Contoso.NotClaude_abc!Claude");
-    Check("a package whose name only ends in Claude is not Claude's", !Core_LinkOpensProfile(&li, L"Claude", stock, TRUE));
+    Check("a package whose name only ends in Claude is not Claude's", !Core_LinkOpensProfile(&li, &stockProfile));
 
     Check("package name: sideloaded Claude", Core_NamesClaudePackage(L"Claude_1.2.3.0_x64__pzs8sxrjxfjjc"));
     Check("package name: Claude of a publisher", Core_NamesClaudePackage(L"AnthropicPBC.Claude_2.0.0.0_x64__fnn82j28hfe8t"));
@@ -567,6 +609,44 @@ static void TestProfileFilePaths(void)
     Check("profile path: a physical profile preserves its path", Core_ProfileFilePath(&p,
           L"C:\\Users\\X\\AppData\\Roaming\\Claude\\project", out, ARRAYSIZE(out)) &&
           wcscmp(out, L"C:\\Users\\X\\AppData\\Roaming\\Claude\\project") == 0);
+}
+
+/* Main once Claude keeps its data in Claude-Data: paths of before name the
+ * folder it left. */
+static void TestMovedProfilePaths(void)
+{
+    Profile p;
+    WCHAR out[MAX_PATH];
+    ZeroMemory(&p, sizeof p);
+    p.isStock = TRUE;
+    StringCchCopyW(p.dataDir, ARRAYSIZE(p.dataDir), L"C:\\L\\Claude-Data\\claude_x");
+    StringCchCopyW(p.storageDir, ARRAYSIZE(p.storageDir), p.dataDir);
+    StringCchCopyW(p.movedFrom, ARRAYSIZE(p.movedFrom), L"C:\\R\\Claude");
+    Check("moved profile: a path of before is found in the new folder",
+          Core_ProfileFilePath(&p, L"C:\\R\\Claude\\scratch-workspaces\\a\\b\\w", out, ARRAYSIZE(out)) &&
+          wcscmp(out, L"C:\\L\\Claude-Data\\claude_x\\scratch-workspaces\\a\\b\\w") == 0);
+    Check("moved profile: a path of now stays",
+          Core_ProfileFilePath(&p, L"C:\\L\\Claude-Data\\claude_x\\config.json", out, ARRAYSIZE(out)) &&
+          wcscmp(out, L"C:\\L\\Claude-Data\\claude_x\\config.json") == 0);
+    Check("moved profile: both folders are its own", Core_InProfile(&p, L"c:\\r\\claude\\x") && Core_InProfile(&p, L"C:\\L\\Claude-Data\\claude_x"));
+    Check("moved profile: another profile's is not", !Core_InProfile(&p, L"C:\\R\\Claude-Work\\x") && !Core_InProfile(&p, L"") && !Core_InProfile(&p, NULL));
+    Check("\"no folder\" area: of now and of before", Core_InScratchArea(&p, L"C:\\L\\Claude-Data\\claude_x\\scratch-workspaces\\a\\b\\w") &&
+          Core_InScratchArea(&p, L"C:\\R\\Claude\\scratch-workspaces\\a\\b\\w"));
+    Check("\"no folder\" area: not the data folder nor a look-alike", !Core_InScratchArea(&p, L"C:\\R\\Claude") &&
+          !Core_InScratchArea(&p, L"C:\\R\\Claude\\scratch-workspaces-old\\w") && !Core_InScratchArea(&p, L"D:\\scratch-workspaces\\w"));
+    p.movedFrom[0] = 0;
+    Check("a profile that never moved has one folder", !Core_InProfile(&p, L"C:\\R\\Claude\\x"));
+}
+
+static void TestShortTempNames(void)
+{
+    WCHAR out[SESSION_ID_CCH];
+    Check("short temporary name", Core_ShortTempName(L"3f6c1a92-5d0e-4b7a-9c84-1e2d3f4a5b6c", out, ARRAYSIZE(out)) && wcscmp(out, L"867660039506") == 0);
+    Check("short temporary name: the id's case does not count",
+          Core_ShortTempName(L"5E8D2C71-9A3B-4F60-8D15-7C6B5A4E3D2F", out, ARRAYSIZE(out)) && wcscmp(out, L"264922013459") == 0);
+    Check("short temporary name: twelve digits, zeros included",
+          Core_ShortTempName(L"00000000-0000-0000-0000-000000000162", out, ARRAYSIZE(out)) && wcscmp(out, L"001439239195") == 0);
+    Check("short temporary name: only of an id", !Core_ShortTempName(L"3f6c1a92", out, ARRAYSIZE(out)));
 }
 
 static BOOL MemberIs(const char *json, const char *key, const char *expect)
@@ -907,6 +987,7 @@ int wmain(void)
     TestDrawingMath();
     TestLaunchArgs();
     TestSanitizeUrl();
+    TestLinkSessions();
     TestNames();
     TestLogParsing();
     TestQuitParsing();
@@ -915,6 +996,8 @@ int wmain(void)
     TestMisc();
     TestPathsAndTimes();
     TestProfileFilePaths();
+    TestMovedProfilePaths();
+    TestShortTempNames();
     TestJsonAndVersions();
     printf("Core tests: %d checks, %d failure(s).\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

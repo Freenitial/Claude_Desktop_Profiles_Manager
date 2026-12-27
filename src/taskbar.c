@@ -39,7 +39,10 @@
 #define APPS_WAIT_MS      8000   /* at most, for the Apps folder to take the shortcuts' change before the taskbar is told */
 #define START_WAIT_MS     90000  /* Claude takes a moment to start */
 #define START_RECHECK_MS  100    /* one more look after its folder changed: its window follows at once */
+#define START_HANDOVER_MS 2000   /* on Windows 10, the Claude started can hand over to another process and exit */
 #define UPDATE_WAIT_MS    120000 /* Windows installs the new package after closing Claude */
+#define UPDATE_RECHECK_MS 250    /* it lists that package a moment before it can be started (measured: 0.3 to 2 s)... */
+#define UPDATE_RECHECKS   6      /* ...with no event then: so many more looks, each after twice the wait of the last */
 #define REOPEN_WAIT_MS    60000  /* Windows opens Claude again by itself (measured: 1 to 33 s) */
 #define WATCH_STOP_MS     10000  /* includes a watcher's bounded notification-area calls */
 #define WATCH_REGISTRATION_MUTEX L"Local\\ClaudeDesktopProfilesManager.WatcherRegistration"
@@ -68,8 +71,7 @@ static ClaudePackage g_watchPkg;
 static HWND g_watchWindow;
 static UINT g_taskbarCreated;
 static BOOL g_waitingForApps, g_trayScheduled;
-static HANDLE g_started;                /* the profile's Claude has started */
-static WCHAR g_startedDir[MAX_PATH];    /* ...the data folder it runs */
+static HANDLE g_started;                /* a Claude has started: the profile's, perhaps */
 static HANDLE g_appsChanged;            /* the Apps folder changed */
 static HANDLE g_reopened;               /* set while a newer start of the profile waits for this watcher... */
 static DWORD g_reopenedPid;             /* ...with the Claude process started for it (0: unknown) */
@@ -210,6 +212,20 @@ static BOOL HasId(IPropertyStore *store, const WCHAR *aumid)
     return HasValue(store, &PKEY_AppUserModel_ID, aumid, FALSE);
 }
 
+/* The window shows under Claude's own taskbar button: it has no ID of its
+ * own, or Claude's. An artifact installed as an app has another, with an
+ * icon and a pin of its own. */
+static BOOL ShowsAsClaude(IPropertyStore *store)
+{
+    PROPVARIANT variant;
+    BOOL claude;
+    PropVariantInit(&variant);
+    if (FAILED(IPropertyStore_GetValue(store, &PKEY_AppUserModel_ID, &variant))) return FALSE;
+    claude = variant.vt != VT_LPWSTR || !variant.pwszVal || !variant.pwszVal[0] || Core_EndsWithI(variant.pwszVal, L"!Claude");
+    PropVariantClear(&variant);
+    return claude;
+}
+
 /* The window shows the tag's relaunch icon and name (a rename may change only
  * the name's case). */
 static BOOL RelaunchCurrent(IPropertyStore *store, const WindowTag *tag)
@@ -226,7 +242,7 @@ static BOOL IsButtonWindow(HWND window)
 }
 
 typedef enum TagMode {
-    TAG_IF_NEEDED,   /* a window without the profile's ID gets it */
+    TAG_IF_NEEDED,   /* a window under Claude's button gets the profile's ID */
     TAG_RELAUNCH,    /* a window with the profile's ID gets the current relaunch values */
     TAG_REFRESH,     /* new relaunch values under a temporary ID... */
     TAG_FINISH,      /* ...then, once the taskbar shows it, the profile's ID again */
@@ -276,7 +292,7 @@ static BOOL TagWindow(HWND window, const WindowTag *tag, TagMode mode)
     default:
         if (HasId(store, tag->aumid)) {
             stale = !RelaunchCurrent(store, tag);
-        } else if (!g_retagging || !HasId(store, interim)) {
+        } else if (HasId(store, interim) ? !g_retagging : ShowsAsClaude(store)) {
             /* A temporary ID left by a watcher stopped mid-way ends here too. */
             SetRelaunch(store, tag);
             SetValue(store, &PKEY_AppUserModel_ID, tag->aumid);
@@ -786,16 +802,15 @@ static DWORD PumpUntil(const HANDLE *handles, DWORD count, DWORD ms)
     }
 }
 
-/* A process created its Chrome_MessageWindow, titled with its data folder
- * (see Claude_UpdateRunning): the profile's Claude has started. */
+/* A process created its Chrome_MessageWindow (see Claude_UpdateRunning): a
+ * look tells whether it is the profile's Claude. */
 static void CALLBACK MessageWindowCreated(HWINEVENTHOOK hook, DWORD event, HWND window, LONG object, LONG child, DWORD thread, DWORD time)
 {
-    WCHAR windowClass[32], title[MAX_PATH];
+    WCHAR windowClass[32];
     (void)hook; (void)event; (void)thread; (void)time;
-    if (object != OBJID_WINDOW || child != CHILDID_SELF || !window || !GetClassNameW(window, windowClass, ARRAYSIZE(windowClass)) ||
-        CompareStringOrdinal(windowClass, -1, L"Chrome_MessageWindow", -1, FALSE) != CSTR_EQUAL)
-        return;
-    if (GetWindowTextW(window, title, ARRAYSIZE(title)) > 0 && Core_PathEquals(title, g_startedDir)) SetEvent(g_started);
+    if (object == OBJID_WINDOW && child == CHILDID_SELF && window && GetClassNameW(window, windowClass, ARRAYSIZE(windowClass)) &&
+        CompareStringOrdinal(windowClass, -1, L"Chrome_MessageWindow", -1, FALSE) == CSTR_EQUAL && GetWindowTextLengthW(window) > 0)
+        SetEvent(g_started);
 }
 
 /* Every process's window creations, where the profile's Claude shows its
@@ -808,6 +823,30 @@ static HWINEVENTHOOK WatchEveryWindowCreation(const WCHAR *folder)
     return hook;
 }
 
+/* The profile's folder, where a starting Claude writes; one that cannot be
+ * watched leaves every process's window creations. `*look` gets the handle
+ * that tells when to look, `*change` the folder's. */
+static void WatchForStart(const WCHAR *folder, const Profile *profile, HANDLE *look, HANDLE *change, HWINEVENTHOOK *hook)
+{
+    if (*hook) UnhookWinEvent(*hook);
+    *hook = NULL;
+    *change = FindFirstChangeNotificationW(profile->storageDir, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+    *look = *change != INVALID_HANDLE_VALUE ? *change : g_started;
+    if (*change != INVALID_HANDLE_VALUE) return;
+    Util_Log(L"taskbar watcher for %s: its folder cannot be watched (error %lu)", folder, GetLastError());
+    *hook = WatchEveryWindowCreation(folder);
+}
+
+/* The profile's Claude runs now. Main's may just have moved its data: its
+ * window is then named after the new folder. */
+static BOOL HasStarted(Profile *profile)
+{
+    WCHAR local[MAX_PATH];
+    if (Claude_IsRunning(profile)) return TRUE;
+    return profile->isStock && !profile->movedFrom[0] && Util_LocalAppData(local, ARRAYSIZE(local)) &&
+           Profiles_ResolveStorage(profile, local, g_watchPkg.family) && profile->movedFrom[0] && Claude_IsRunning(profile);
+}
+
 /* Handles of the wait for the profile's start, by index. */
 enum { STARTUP_LOOK, STARTUP_QUIT, STARTUP_HANDOVER, STARTUP_LAUNCHED_EXIT, STARTUP_HANDLE_COUNT };
 
@@ -816,12 +855,13 @@ enum { STARTUP_LOOK, STARTUP_QUIT, STARTUP_HANDOVER, STARTUP_LAUNCHED_EXIT, STAR
  * `ms` is 0, a single look); -1 with `interrupted` when the watcher is told to
  * stop or the wait fails (logged).
  * With the `pid` of the Claude just started, the window creations of that
- * process are watched and its exit ends the wait, after one more look.
- * Without it (Windows opened Claude itself), or when that process cannot be
- * watched, the profile's folder is: a starting Claude creates its lock file
- * there right before its window and keeps writing under it, and each change
- * brings a look, then one more a moment later. Only a folder that cannot be
- * watched leaves every process's window creations to watch. */
+ * process are watched. Without it (Windows opened Claude itself), or when that
+ * process cannot be watched, the profile's folder is: a starting Claude
+ * creates its lock file there right before its window and keeps writing under
+ * it, and each change brings a look, then one more a moment later. So it is
+ * for a moment once that process has exited: it handed over to another one
+ * (on Windows 10, for Main), or gave up. Only a folder that cannot be watched
+ * leaves every process's window creations to watch. */
 static int WaitForProfile(const WCHAR *folder, DWORD pid, ProfileList *list, HANDLE quit, HANDLE handover, DWORD ms,
                           BOOL *interrupted)
 {
@@ -841,7 +881,6 @@ static int WaitForProfile(const WCHAR *folder, DWORD pid, ProfileList *list, HAN
     handles[STARTUP_QUIT] = quit;
     handles[STARTUP_HANDOVER] = handover;
     ResetEvent(g_started);
-    StringCchCopyW(g_startedDir, ARRAYSIZE(g_startedDir), list->items[i].dataDir);
     if (pid) {
         process = OpenProcess(SYNCHRONIZE, FALSE, pid);
         openError = process ? ERROR_SUCCESS : GetLastError();
@@ -859,28 +898,17 @@ static int WaitForProfile(const WCHAR *folder, DWORD pid, ProfileList *list, HAN
                      folder, pid, openError);
         }
     }
-    if (!exited && !hook) {
-        change = FindFirstChangeNotificationW(list->items[i].storageDir, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
-        if (change != INVALID_HANDLE_VALUE) {
-            handles[STARTUP_LOOK] = change;
-        } else {
-            Util_Log(L"taskbar watcher for %s: its folder cannot be watched (error %lu)", folder, GetLastError());
-            hook = WatchEveryWindowCreation(folder);
-        }
-    }
+    if (exited) deadline = min(deadline, GetTickCount64() + START_HANDOVER_MS);
+    if (!hook) WatchForStart(folder, &list->items[i], &handles[STARTUP_LOOK], &change, &hook);
     /* Armed before looking, so a start in between still counts. */
     for (;;) {
         ULONGLONG now;
         DWORD wait;
-        if (Claude_IsRunning(&list->items[i])) break;
+        if (HasStarted(&list->items[i])) break;
         now = GetTickCount64();
-        if (exited) {
-            Util_Log(L"taskbar watcher for %s: Claude pid %lu ended without starting the profile", folder, pid);
-            i = -1;
-            break;
-        }
         if (now >= deadline) {
-            Util_Log(L"taskbar watcher for %s: its Claude did not start within %lu s", folder, ms / 1000);
+            if (exited) Util_Log(L"taskbar watcher for %s: Claude pid %lu ended without starting the profile", folder, pid);
+            else Util_Log(L"taskbar watcher for %s: its Claude did not start within %lu s", folder, ms / 1000);
             i = -1;
             break;
         }
@@ -898,6 +926,9 @@ static int WaitForProfile(const WCHAR *folder, DWORD pid, ProfileList *list, HAN
             }
         } else if (wait == STARTUP_LAUNCHED_EXIT) {
             exited = TRUE;
+            count = STARTUP_LAUNCHED_EXIT;   /* its handle, the last one, stays signaled */
+            deadline = min(deadline, GetTickCount64() + START_HANDOVER_MS);
+            WatchForStart(folder, &list->items[i], &handles[STARTUP_LOOK], &change, &hook);
         } else if (wait == STARTUP_QUIT || wait == STARTUP_HANDOVER || wait == WAIT_FAILED) {
             if (wait == WAIT_FAILED) Util_Log(L"taskbar watcher for %s: waiting for Claude to start failed (error %lu)", folder, GetLastError());
             if (interrupted) *interrupted = TRUE;
@@ -1020,10 +1051,11 @@ static BOOL ReopenAfterUpdate(const WCHAR *folder, const WCHAR *ran, HANDLE quit
     HANDLE handles[PACKAGE_HANDLE_COUNT];
     HKEY packages = NULL;
     ULONGLONG deadline;
+    DWORD recheckMs = UPDATE_RECHECK_MS;
     BOOL updated = FALSE, rearm = TRUE, interrupted = FALSE, identity = FALSE;
     LSTATUS rc;
     HRESULT hr;
-    int i;
+    int i, rechecks = UPDATE_RECHECKS;
 
     *pid = 0;
     Profiles_Load(&list, &g_watchPkg);
@@ -1032,7 +1064,8 @@ static BOOL ReopenAfterUpdate(const WCHAR *folder, const WCHAR *ran, HANDLE quit
     Util_Log(L"%s closed for a Claude update", folder);
 
     /* The new package: a change to the user's package list or to the Apps
-     * folder wakes the check. */
+     * folder wakes the check, and so did Claude's end; a few more looks
+     * follow each. */
     handles[PACKAGE_LIST_CHANGED] = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!handles[PACKAGE_LIST_CHANGED]) {
         Util_Log(L"taskbar watcher for %s cannot wait for the Claude update (error %lu)", folder, GetLastError());
@@ -1069,9 +1102,14 @@ static BOOL ReopenAfterUpdate(const WCHAR *folder, const WCHAR *ran, HANDLE quit
             Util_Log(L"no new Claude package after %s closed for an update", folder);
             break;
         }
-        wait = PumpUntil(handles, PACKAGE_HANDLE_COUNT, (DWORD)(deadline - now));
-        if (wait == PACKAGE_LIST_CHANGED) {
-            rearm = TRUE;
+        wait = PumpUntil(handles, PACKAGE_HANDLE_COUNT, (DWORD)(rechecks > 0 ? min(deadline - now, (ULONGLONG)recheckMs) : deadline - now));
+        if (wait == WAIT_TIMEOUT) {
+            if (rechecks > 0) rechecks--;
+            recheckMs *= 2;
+        } else if (wait == PACKAGE_LIST_CHANGED || wait == PACKAGE_APPS_CHANGED) {
+            if (wait == PACKAGE_LIST_CHANGED) rearm = TRUE;
+            rechecks = UPDATE_RECHECKS;
+            recheckMs = UPDATE_RECHECK_MS;
         } else if (wait == PACKAGE_REOPENED) {
             if (ReopenedClaudeLives(&list.items[i])) {
                 Util_Log(L"%s was opened again during the Claude update", folder);
@@ -1097,7 +1135,9 @@ static BOOL ReopenAfterUpdate(const WCHAR *folder, const WCHAR *ran, HANDLE quit
         return TRUE;
     }
     if (interrupted || (i = Profiles_Find(&list, folder)) < 0) return FALSE;
-    hr = Claude_Launch(&g_watchPkg, &list.items[i], NULL, pid, &identity);
+    /* The package can be there and not start yet; a stop, or the user opening the profile, ends the wait for it. */
+    while ((hr = Claude_Launch(&g_watchPkg, &list.items[i], NULL, pid, &identity)) == CLAUDE_BEING_UPDATED && GetTickCount64() < deadline)
+        if (PumpUntil(&handles[PACKAGE_QUIT], PACKAGE_HANDLE_COUNT - PACKAGE_QUIT, UPDATE_RECHECK_MS) != WAIT_TIMEOUT) return FALSE;
     if (FAILED(hr)) {
         Util_Log(L"could not open %s again after the Claude update (0x%08lX)", folder, (unsigned long)hr);
         return FALSE;

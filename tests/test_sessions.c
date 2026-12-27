@@ -30,6 +30,8 @@ static const WCHAR *const g_priorId = L"aaaaaaaa-0000-4000-8000-000000000002";
 static const WCHAR *const g_preClearId = L"aaaaaaaa-0000-4000-8000-000000000003";
 static const WCHAR *const g_claimedId = L"aaaaaaaa-0000-4000-8000-000000000004";
 static const WCHAR *const g_duplicateId = L"aaaaaaaa-0000-4000-8000-000000000005";
+static const WCHAR *const g_overflowId = L"aaaaaaaa-0000-4000-8000-000000000006";
+static const WCHAR *const g_givenUpId = L"aaaaaaaa-0000-4000-8000-000000000007";
 static const WCHAR *const g_longId = L"bbbbbbbb-0000-4000-8000-000000000001";
 static const WCHAR *const g_editIds[3] = {
     L"cccccccc-0000-4000-8000-000000000001", L"cccccccc-0000-4000-8000-000000000002", L"cccccccc-0000-4000-8000-000000000003"
@@ -158,6 +160,23 @@ static BOOL IsTrue(const char *value, size_t length, void *context)
 {
     (void)context;
     return Core_JsonTrue(value, length);
+}
+
+static BOOL IsNull(const char *value, size_t length, void *context)
+{
+    (void)context;
+    return length == 4 && memcmp(value, "null", 4) == 0;
+}
+
+/* A time in ms since 1970, of the last minute. */
+static BOOL IsRecentTime(const char *value, size_t length, void *context)
+{
+    FILETIME now;
+    ULONGLONG ms, written;
+    (void)context;
+    GetSystemTimeAsFileTime(&now);
+    ms = ((((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime) - 116444736000000000ULL) / 10000;
+    return Core_JsonNumber(value, length, &written) && written <= ms && ms - written < 60000;
 }
 
 static BOOL IsAny(const char *value, size_t length, void *context)
@@ -610,6 +629,168 @@ static BOOL CheckCopy(SessionSet *s, int row, int target, const WCHAR *projects,
           Util_FileExists(marker));
     Check("scratch copy: absent stock logical directory stays absent", !Util_DirExists(s->profiles.items[0].dataDir));
     return TRUE;
+}
+
+static BOOL SetModified(const WCHAR *path, ULONGLONG ticks);
+
+/* Creation time of `path`, a file or a folder. */
+static BOOL SetCreated(const WCHAR *path, ULONGLONG ticks)
+{
+    HANDLE file = CreateFileW(path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    FILETIME created;
+    BOOL ok;
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    created.dwLowDateTime = (DWORD)ticks;
+    created.dwHighDateTime = (DWORD)(ticks >> 32);
+    ok = SetFileTime(file, &created, NULL, NULL);
+    CloseHandle(file);
+    return ok;
+}
+
+#define EARLIER_TICKS 132000000000000000ULL
+#define LATER_TICKS   133000000000000000ULL
+
+/* Main once Claude keeps its data in Claude-Data: which folder Claude runs
+ * on, by what it left in each. */
+static void TestMovedStorage(void)
+{
+    static const struct {
+        const char *name;
+        const WCHAR *inPackage;        /* an item of the package's copy, NULL: no copy */
+        const WCHAR *record;           /* Claude's record there, NULL: none */
+        BOOL installId, whole, roaming, movedIsOlder;
+        BOOL moved;                    /* the folder in Claude-Data is the one */
+    } kCases[] = {
+        { "a new installation", NULL, NULL, TRUE, FALSE, FALSE, FALSE, TRUE },
+        { "a new installation Claude has only just made", NULL, NULL, FALSE, FALSE, FALSE, FALSE, TRUE },
+        { "moved out of the package, its records left there", NULL, L"left", TRUE, FALSE, FALSE, FALSE, TRUE },
+        { "copied out of the package", L"config.json", NULL, TRUE, TRUE, FALSE, FALSE, TRUE },
+        { "something written in the package since", L"config.json", NULL, TRUE, FALSE, FALSE, TRUE, TRUE },
+        { "the package's data is the older one", L"config.json", NULL, TRUE, FALSE, FALSE, FALSE, FALSE },
+        { "gone back to the package", L"config.json", L"back", TRUE, FALSE, FALSE, TRUE, FALSE },
+        { "beside a folder left in Roaming", NULL, NULL, TRUE, FALSE, TRUE, FALSE, TRUE },
+    };
+    WCHAR leaf[64], local[MAX_PATH], moved[MAX_PATH], package[MAX_PATH], roaming[MAX_PATH], path[MAX_PATH], lower[64], name[96], shown[MAX_PATH];
+    Profile p, secondary;
+    size_t i;
+    Check("moved data: package name in lower case", LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, g_family, -1, lower, ARRAYSIZE(lower), NULL, NULL, 0) > 0);
+    for (i = 0; i < ARRAYSIZE(kCases); i++) {
+        char check[200];
+        BOOL ready, resolved;
+        StringCchPrintfW(leaf, ARRAYSIZE(leaf), L"moved-%d", (int)i);
+        ready = FixturePath(leaf, local, ARRAYSIZE(local)) &&
+                SUCCEEDED(StringCchPrintfW(moved, ARRAYSIZE(moved), L"%s\\Claude-Data\\%s", local, lower)) && SaveIn(moved, L"config.json", "{}") &&
+                SUCCEEDED(StringCchPrintfW(package, ARRAYSIZE(package), L"%s\\Packages\\%s\\LocalCache\\Roaming\\Claude", local, g_family)) &&
+                Join(moved, L"config.json", path, ARRAYSIZE(path)) && SetCreated(path, kCases[i].movedIsOlder ? EARLIER_TICKS : LATER_TICKS);
+        if (ready && kCases[i].installId) ready = SaveIn(moved, L"ant-did", "id") && Join(moved, L"ant-did", path, ARRAYSIZE(path)) && SetCreated(path, LATER_TICKS);
+        if (ready && kCases[i].whole)
+            ready = SUCCEEDED(StringCchPrintfW(name, ARRAYSIZE(name), L".user-data-whole.%s", lower)) && SaveIn(moved, name, "whole");
+        if (ready && kCases[i].inPackage)
+            ready = SaveIn(package, kCases[i].inPackage, "{}") && Join(package, kCases[i].inPackage, path, ARRAYSIZE(path)) &&
+                    SetCreated(path, kCases[i].movedIsOlder ? LATER_TICKS : EARLIER_TICKS);
+        if (ready && kCases[i].record)
+            ready = SUCCEEDED(StringCchPrintfW(name, ARRAYSIZE(name), L".user-data-%s.%s", kCases[i].record, lower)) && SaveIn(package, name, "note");
+        StringCchPrintfW(name, ARRAYSIZE(name), L"moved-%d\\R\\Claude", (int)i);
+        ready = ready && SetProfile(&p, L"Moved", name, TRUE) && SUCCEEDED(StringCchCopyW(roaming, ARRAYSIZE(roaming), p.dataDir)) &&
+                FixturePath(leaf, path, ARRAYSIZE(path)) && Join(path, L"R", path, ARRAYSIZE(path)) && MakeDir(path) &&
+                (!kCases[i].roaming || MakeDir(roaming));
+        StringCchPrintfA(check, ARRAYSIZE(check), "moved data, %s: fixture", kCases[i].name);
+        Check(check, ready);
+        if (!ready) continue;
+        resolved = Profiles_ResolveStorage(&p, local, g_family);
+        StringCchPrintfA(check, ARRAYSIZE(check), "moved data, %s: Claude's folder is found", kCases[i].name);
+        Check(check, resolved && Core_PathEquals(p.storageDir, kCases[i].moved ? moved : package) &&
+              Core_PathEquals(p.dataDir, kCases[i].moved ? moved : roaming));
+        StringCchPrintfA(check, ARRAYSIZE(check), "moved data, %s: the folder it left is known", kCases[i].name);
+        Check(check, kCases[i].moved ? Core_PathEquals(p.movedFrom, roaming) : !p.movedFrom[0]);
+    }
+    Check("moved data: shown with where it is", (Profiles_ShownFolder(&p, shown, ARRAYSIZE(shown)), wcsncmp(shown, L"%LOCALAPPDATA%\\Claude-Data\\", 27) == 0) &&
+          Core_EndsWithI(shown, lower));
+    Check("moved data: another profile stays in Roaming", SetProfile(&secondary, L"MovedSecondary", L"moved-0\\R\\Claude-Work", FALSE) &&
+          Profiles_ResolveStorage(&secondary, local, g_family) && Core_PathEquals(secondary.storageDir, secondary.dataDir) && !secondary.movedFrom[0]);
+}
+
+/* The entries are those of the organization config.json names. */
+static void TestOrganizationInUse(void)
+{
+    static const struct { const char *name; const char *organization; const WCHAR *expected; } kCases[] = {
+        { "the one in use, though another has a later entry", "org-1", L"org-1" },
+        { "none when the one in use has no entry", "org-3", NULL },
+        { "the one with the latest entry when none is named", NULL, L"org-2" },
+    };
+    ProfileList profiles;
+    WCHAR first[MAX_PATH], second[MAX_PATH], path[MAX_PATH], expected[MAX_PATH];
+    char config[256], check[160];
+    size_t i;
+    BOOL ready;
+    ZeroMemory(&profiles, sizeof profiles);
+    profiles.count = 1;
+    ready = PrepareProfile(&profiles.items[0], L"Organizations", L"organizations\\profile", L"account", L"org-1", first, ARRAYSIZE(first)) &&
+            Join(profiles.items[0].storageDir, L"claude-code-sessions\\account\\org-2", second, ARRAYSIZE(second)) && MakeDir(second) &&
+            WriteEntry(first, g_oldId, "") && WriteEntry(second, g_projectId, "") && EntryPath(first, g_oldId, path, ARRAYSIZE(path)) &&
+            SetModified(path, EARLIER_TICKS);
+    Check("organization fixtures ready", ready);
+    if (!ready) return;
+    for (i = 0; i < ARRAYSIZE(kCases); i++) {
+        SessionSet set;
+        BOOL found;
+        if (kCases[i].organization)
+            StringCchPrintfA(config, sizeof config, "{\"lastKnownAccountUuid\":\"account\",\"lastActiveOrgUuid\":\"%s\"}", kCases[i].organization);
+        else StringCchCopyA(config, sizeof config, "{\"lastKnownAccountUuid\":\"account\"}");
+        found = SaveIn(profiles.items[0].storageDir, CLAUDE_APP_SETTINGS, config) && SessionStore_LoadProfiles(&set, &profiles);
+        expected[0] = 0;
+        if (kCases[i].expected) {
+            Join(profiles.items[0].storageDir, L"claude-code-sessions\\account", expected, ARRAYSIZE(expected));
+            Join(expected, kCases[i].expected, expected, ARRAYSIZE(expected));
+        }
+        StringCchPrintfA(check, sizeof check, "organization shown: %s", kCases[i].name);
+        Check(check, found && set.source[0].signedIn &&
+              (expected[0] ? Core_PathEquals(set.source[0].entriesDir, expected) && set.rowCount == 1 : !set.source[0].entriesDir[0] && !set.rowCount));
+        if (found) SessionStore_Free(&set);
+    }
+    Check("a session is known in every organization of the profile",
+          SessionStore_HasSession(&profiles.items[0], L"local_33333333-3333-4333-8333-333333333333") &&
+          SessionStore_HasSession(&profiles.items[0], L"local_22222222-2222-4222-8222-222222222222"));
+    Check("a session the profile does not have", !SessionStore_HasSession(&profiles.items[0], L"local_00000000-0000-4000-8000-000000000000") &&
+          !SessionStore_HasSession(&profiles.items[0], L"local_*") && !SessionStore_HasSession(&profiles.items[0], L"..\\local_x"));
+    Check("a Cowork task is known too", Join(profiles.items[0].storageDir, L"local-agent-mode-sessions\\account\\org-2", path, ARRAYSIZE(path)) &&
+          SaveIn(path, L"local_task.json", "{}") && SessionStore_HasSession(&profiles.items[0], L"local_task"));
+}
+
+/* What Claude keeps with a title and a star, changed with them. */
+static void TestTitleAndStarMembers(void)
+{
+    ProfileList profiles;
+    SessionSet set;
+    PendingEdit edit;
+    WCHAR entries[MAX_PATH], files[2][MAX_PATH], text[SESSION_TITLE_CCH];
+    BOOL ready, waiting;
+    int i, rows[2];
+    ZeroMemory(&profiles, sizeof profiles);
+    profiles.count = 1;
+    ready = PrepareProfile(&profiles.items[0], L"Members", L"members\\profile", g_accountId, g_organizationId, entries, ARRAYSIZE(entries)) &&
+            WriteEntry(entries, g_editIds[0], ",\"titleSetAtMs\":5,\"pinCopyId\":\"cse_fixture\"") && WriteEntry(entries, g_editIds[1], "");
+    for (i = 0; ready && i < 2; i++) ready = EntryPath(entries, g_editIds[i], files[i], MAX_PATH);
+    ready = ready && SessionStore_LoadProfiles(&set, &profiles);
+    Check("title and star fixtures ready", ready);
+    if (!ready) return;
+    ZeroMemory(&edit, sizeof edit);
+    for (i = 0; i < 2; i++) {
+        rows[i] = FindRow(&set, g_editIds[i]);
+        StringCchCopyW(edit.key, ARRAYSIZE(edit.key), g_editIds[i]);
+        edit.op = PENDING_TITLE;
+        StringCchCopyW(edit.value, ARRAYSIZE(edit.value), L"Named here");
+        ready = ready && rows[i] >= 0 && SessionEdit_Change(NULL, &profiles.items[0], &set.entries[set.rows[rows[i]].entry[0]], &edit, &waiting, NULL, 0) && !waiting;
+        edit.op = PENDING_STAR;
+        StringCchCopyW(edit.value, ARRAYSIZE(edit.value), L"1");
+        ready = ready && SessionEdit_Change(NULL, &profiles.items[0], &set.entries[set.rows[rows[i]].entry[0]], &edit, &waiting, NULL, 0) && !waiting;
+    }
+    Check("titles and stars set", ready && ReadString(files[0], "title", text, ARRAYSIZE(text)) && wcscmp(text, L"Named here") == 0 &&
+          ReadTrue(files[0], "isStarred") && ReadTrue(files[1], "isStarred"));
+    Check("a title set here is newer than any a terminal gave", CheckMember(files[0], "titleSetAtMs", IsRecentTime, NULL));
+    Check("a star set here is not taken from the server's copy", CheckMember(files[0], "pinCopyId", IsNull, NULL));
+    Check("an entry without them gets neither member", !HasMember(files[1], "titleSetAtMs") && !HasMember(files[1], "pinCopyId"));
+    SessionStore_Free(&set);
 }
 
 static void TestSessions(const ProfileList *profiles, const WCHAR *projects)
@@ -1440,8 +1621,11 @@ static void TestOtherTranscripts(const WCHAR *projects)
     ZeroMemory(&profiles, sizeof profiles);
     profiles.count = 1;
     ready = PrepareProfile(&profiles.items[0], L"Lineage", L"lineage\\profile", g_accountId, g_organizationId, entries, ARRAYSIZE(entries)) &&
-            SUCCEEDED(StringCchPrintfA(extra, sizeof extra, ",\"priorCliSessionIds\":[\"%ls\", \"%ls\",\"not-a-uuid\"],\"preClearCliSessionId\":\"%ls\"",
-                                       g_priorId, g_claimedId, g_preClearId)) &&
+            SUCCEEDED(StringCchPrintfA(extra, sizeof extra, ",\"priorCliSessionIds\":[\"%ls\", \"%ls\",\"not-a-uuid\"],\"preClearCliSessionId\":\"%ls\","
+                                                            "\"overflowCliSessionIds\":[\"%ls\"],\"givenUpCliSessionIds\":[\"%ls\"]",
+                                       g_priorId, g_claimedId, g_preClearId, g_overflowId, g_givenUpId)) &&
+            SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\lineage\\%s.jsonl", projects, g_overflowId)) && Save(path, "12345") &&
+            SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\lineage\\%s.jsonl", projects, g_givenUpId)) && Save(path, "1234567") &&
             WriteEntry(entries, g_lineageId, extra) && WriteEntry(entries, g_claimedId, "") && WriteEntry(entries, g_duplicateId, "") &&
             EntryPath(entries, g_lineageId, entry, ARRAYSIZE(entry)) && CodeDir(projects, code, ARRAYSIZE(code)) &&
             SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\lineage\\%s.jsonl", projects, g_lineageId)) && Save(path, "0123456789") &&
@@ -1461,13 +1645,15 @@ static void TestOtherTranscripts(const WCHAR *projects)
     Check("other transcript fixtures ready", ready);
     if (!ready) return;
     row = FindRow(&set, g_lineageId);
-    Check("a conversation's size counts its other transcripts, not another session's", row >= 0 && set.rows[row].transcriptBytes == 70);
+    Check("a conversation's size counts its other transcripts, not another session's", row >= 0 && set.rows[row].transcriptBytes == 82);
     Check("a session's other transcripts list for deletion with what Claude Code keeps for them",
-          row >= 0 && SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == 8 && Listed(paths, count, entry));
+          row >= 0 && SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == 10 && Listed(paths, count, entry));
     if (paths) {
         const WCHAR *const expected[] = { L"lineage\\aaaaaaaa-0000-4000-8000-000000000001.jsonl",
                                           L"lineage\\aaaaaaaa-0000-4000-8000-000000000002.jsonl",
                                           L"lineage\\aaaaaaaa-0000-4000-8000-000000000003.jsonl",
+                                          L"lineage\\aaaaaaaa-0000-4000-8000-000000000006.jsonl",
+                                          L"lineage\\aaaaaaaa-0000-4000-8000-000000000007.jsonl",
                                           L"lineage\\aaaaaaaa-0000-4000-8000-000000000001.desktop-released.json" };
         const WCHAR *const stores[] = { L"file-history\\aaaaaaaa-0000-4000-8000-000000000001",
                                         L"session-env\\aaaaaaaa-0000-4000-8000-000000000002",
@@ -1852,10 +2038,11 @@ static void TestDeleteEverywhere(const WCHAR *projects)
     SessionSet set;
     PendingEdit edit;
     WCHAR entries[2][MAX_PATH], files[2][MAX_PATH], staged[MAX_PATH], scratch[MAX_PATH], working[MAX_PATH], subfolder[MAX_PATH];
-    WCHAR temporary[MAX_PATH], temporaryFolder[MAX_PATH], longTemporary[LONG_PATH_CCH], leaf[MAX_PATH], neighbor[MAX_PATH];
+    WCHAR temporary[MAX_PATH], temporaryFolder[MAX_PATH], shortFolder[MAX_PATH], shortName[32], longTemporary[LONG_PATH_CCH], leaf[MAX_PATH];
+    WCHAR neighbor[MAX_PATH];
     WCHAR transcript[MAX_PATH], preImport[MAX_PATH], sessionFolder[MAX_PATH], physical[MAX_PATH], pending[MAX_PATH], error[1024];
     WCHAR (*paths)[LONG_PATH_CCH] = NULL;
-    const WCHAR *listed[8];
+    const WCHAR *listed[9];
     char quoted[MAX_PATH * 6 + 4], extra[MAX_PATH * 6 + 64];
     HWND window;
     RemoveResult result;
@@ -1887,7 +2074,9 @@ static void TestDeleteEverywhere(const WCHAR *projects)
             SaveIn(sessionFolder, L"subagent.jsonl", "{}\n") &&
             GetEnvironmentVariableW(L"CLAUDE_CODE_TMPDIR", temporary, ARRAYSIZE(temporary)) > 0 &&
             SUCCEEDED(StringCchPrintfW(temporaryFolder, ARRAYSIZE(temporaryFolder), L"%s\\claude\\C--Fixture\\%s", temporary, g_deletedId)) &&
-            SaveIn(temporaryFolder, L"output.txt", "task\n") && SessionStore_PendingPath(&profiles.items[1], pending, ARRAYSIZE(pending));
+            SaveIn(temporaryFolder, L"output.txt", "task\n") && Core_ShortTempName(g_deletedId, shortName, ARRAYSIZE(shortName)) &&
+            SUCCEEDED(StringCchPrintfW(shortFolder, ARRAYSIZE(shortFolder), L"%s\\claude\\s\\%s", temporary, shortName)) &&
+            SaveIn(shortFolder, L"notes.txt", "scratchpad\n") && SessionStore_PendingPath(&profiles.items[1], pending, ARRAYSIZE(pending));
     /* A temporary folder too long for the Recycle Bin, left to Claude Code. */
     padding = wcslen(temporary) + 40 < MAX_PATH ? MAX_PATH - wcslen(temporary) - 40 : 1;
     wmemset(leaf, L't', padding);
@@ -1907,17 +2096,18 @@ static void TestDeleteEverywhere(const WCHAR *projects)
     listed[0] = files[0];
     listed[1] = files[1];
     listed[2] = staged;
-    listed[3] = working;            /* folders: 3, 4 and 7 */
+    listed[3] = working;            /* folders: 3, 4, 7 and 8 */
     listed[4] = temporaryFolder;
     listed[5] = transcript;
     listed[6] = preImport;
     listed[7] = sessionFolder;
+    listed[8] = shortFolder;
     if (!ready) return;
     row = FindRow(&set, g_deletedId);
     Check("a session another one works under keeps its working folder",
           row >= 0 && !SessionEdit_RemovesWorkingFolder(&set, row, physical, ARRAYSIZE(physical)));
     Check("so its working folder is not listed for deletion",
-          row >= 0 && SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == 7 && !Listed(paths, count, working));
+          row >= 0 && SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == 8 && !Listed(paths, count, working));
     if (paths) HeapFree(GetProcessHeap(), 0, paths);
     paths = NULL;
     SessionStore_Free(&set);
@@ -1931,7 +2121,7 @@ static void TestDeleteEverywhere(const WCHAR *projects)
           SessionEdit_RemovesWorkingFolder(&set, row, physical, ARRAYSIZE(physical)) && Core_PathEquals(physical, working));
     all = SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == (int)ARRAYSIZE(listed);
     for (i = 0; all && i < (int)ARRAYSIZE(listed); i++) all = Listed(paths, count, listed[i]);
-    Check("the deletion lists the entries, the staged transcript, the working folder, the transcript kept before, the temporary folder", all);
+    Check("the deletion lists the entries, the staged transcript, the working folder, the transcript kept before, the temporary folders", all);
     Check("a temporary folder too long for the Recycle Bin is not listed", paths && !Listed(paths, count, longTemporary));
     if (paths) HeapFree(GetProcessHeap(), 0, paths);
     paths = NULL;
@@ -1939,7 +2129,7 @@ static void TestDeleteEverywhere(const WCHAR *projects)
     RecycleWill(REMOVE_CANCELLED, NULL);
     result = SessionEdit_DeleteEverywhere(NULL, &set, row, error, ARRAYSIZE(error));
     all = result == REMOVE_CANCELLED && g_recycle.calls == 1 && g_recycle.count == (int)ARRAYSIZE(listed);
-    for (i = 0; all && i < (int)ARRAYSIZE(listed); i++) all = Recycled(listed[i]) && PathThere(listed[i], i == 3 || i == 4 || i == 7);
+    for (i = 0; all && i < (int)ARRAYSIZE(listed); i++) all = Recycled(listed[i]) && PathThere(listed[i], i == 3 || i == 4 || i >= 7);
     Check("a deletion declined at Windows' question leaves everything", all);
     Check("a declined deletion marks nothing and keeps what waits",
           CountMarks(entries[0]) == 0 && CountMarks(entries[1]) == 0 && Util_FileExists(pending));
@@ -1947,7 +2137,7 @@ static void TestDeleteEverywhere(const WCHAR *projects)
     RecycleWill(REMOVE_DONE, NULL);
     result = SessionEdit_DeleteEverywhere(NULL, &set, row, error, ARRAYSIZE(error));
     all = result == REMOVE_DONE && !g_recycle.escaped && g_recycle.calls == 1 && g_recycle.count == (int)ARRAYSIZE(listed);
-    for (i = 0; all && i < (int)ARRAYSIZE(listed); i++) all = !PathThere(listed[i], i == 3 || i == 4 || i == 7);
+    for (i = 0; all && i < (int)ARRAYSIZE(listed); i++) all = !PathThere(listed[i], i == 3 || i == 4 || i >= 7);
     Check("a session is deleted everywhere in one go", all && !error[0]);
     Check("each profile that listed it gets Claude's mark",
           DeletedMark(entries[0], g_deletedId) > 0 && DeletedMark(entries[1], g_deletedId) > 0 && CountMarks(entries[0]) == 1 && CountMarks(entries[1]) == 1);
@@ -2329,6 +2519,9 @@ int wmain(int argc, WCHAR **argv)
         Check("session fixtures ready", ready);
         if (ready) {
             TestResolution(local);
+            TestMovedStorage();
+            TestOrganizationInUse();
+            TestTitleAndStarMembers();
             TestSessions(&profiles, projects);
             TestCopyRemoval(&profiles, projects);
             TestSettings(&profiles.items[0], local);

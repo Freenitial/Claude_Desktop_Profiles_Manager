@@ -45,13 +45,13 @@ How it works: see [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 
 ## Notes and limitations
 
-- The regular Claude icon always opens Main, with Claude's plain taskbar button until Claude Desktop Profiles Manager opens it or sends it a link. Main is Claude's own `%APPDATA%\Claude`; the others live in `%APPDATA%\Claude-<name>` and open from their shortcuts
+- The regular Claude icon always opens Main, with Claude's plain taskbar button until Claude Desktop Profiles Manager opens it or sends it a link. Main is Claude's own data folder (`%APPDATA%\Claude`, or `%LOCALAPPDATA%\Claude-Data` on recent installations); the others live in `%APPDATA%\Claude-<name>` and open from their shortcuts
 - Cowork runs in one profile at a time: its virtual machine is shared by the whole PC
 - Claude Desktop settings (theme, language, notification-area icon, MCP servers, extensions) belong to each profile; Claude Code settings and memory (`%USERPROFILE%\.claude`) are shared by every profile
 - When its window opens, Claude Desktop Profiles Manager asks GitHub for the latest release, at most every 4 hours
 - A profile shows its icon in the notification area while Claude's own **System tray** setting is on for that profile
 - When Claude updates itself, it closes every open profile: they open again once the update is installed, with their badge and colors (Windows also reopens Main, even if it was closed)
-- Tested with Claude Desktop 2.16120.0. Sign-in routing relies on undocumented behavior that a Claude update can change
+- Tested with Claude Desktop 20.3155.1. A Claude update can break something until this tool is updated too
 
 ## Troubleshooting
 

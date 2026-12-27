@@ -396,6 +396,31 @@ static BOOL ClaudeArtExe(const ClaudePackage *pkg, WCHAR *exe, size_t cch)
     return Claude_FindPackage(&current) && SUCCEEDED(StringCchCopyW(exe, cch, current.exe));
 }
 
+/* What the artwork in `exe` looks like, 0 when it cannot be read. Kept for
+ * the last exe asked for: its path holds Claude's version. */
+#define ART_HASH_SIZE 48
+static DWORD ArtworkHash(const WCHAR *exe)
+{
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static WCHAR hashedExe[MAX_PATH];
+    static DWORD hashed;
+    const size_t bytes = (size_t)ART_HASH_SIZE * ART_HASH_SIZE * sizeof(DWORD);
+    DWORD hash = 0, *pixels;
+    AcquireSRWLockExclusive(&lock);
+    if (hashed && Core_PathEquals(exe, hashedExe)) {
+        hash = hashed;
+    } else if ((pixels = (DWORD *)Alloc(bytes)) != NULL) {
+        if (TakeIconPixels(ExtractSizedIcon(exe, ART_HASH_SIZE), ART_HASH_SIZE, pixels)) {
+            hash = (DWORD)Core_HashBytes(CORE_HASH_START, pixels, bytes);
+            if (!hash) hash = 1;
+            if (SUCCEEDED(StringCchCopyW(hashedExe, ARRAYSIZE(hashedExe), exe))) hashed = hash;
+        }
+        Free(pixels);
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return hash;
+}
+
 /* The profile's icon at size x size: the artwork of `artExe` (NULL: the
  * manager's own) with the badge. FALSE when that artwork cannot be read. */
 static BOOL RenderProfileIcon(const WCHAR *artExe, const Profile *profile, int size, DWORD *pixels, const Glyph *glyph)
@@ -550,14 +575,14 @@ static BOOL IconsDir(WCHAR *out, size_t cch)
            SUCCEEDED(StringCchPrintfW(out, cch, L"%s\\icons", state));
 }
 
-/* The file name encodes what the icon shows (name, color, whether it is drawn
- * on the Claude artwork, and the drawing's revision), so a change produces a
- * new file and Explorer's icon cache cannot serve a stale image. */
+/* The file name encodes what the icon shows (name, color, Claude's artwork or
+ * the manager's (0), and the drawing's revision), so a change produces a new
+ * file and Explorer's icon cache cannot serve a stale image. */
 #define ICON_REVISION 4
-static BOOL IconFilePath(const WCHAR *directory, const Profile *profile, BOOL claudeArt, WCHAR *out, size_t cch)
+static BOOL IconFilePath(const WCHAR *directory, const Profile *profile, DWORD artwork, WCHAR *out, size_t cch)
 {
-    WCHAR style[LABEL_CCH + 16];
-    StringCchPrintfW(style, ARRAYSIZE(style), L"%s|%d|%c|%d", profile->name, profile->color, claudeArt ? L'c' : L'x', ICON_REVISION);
+    WCHAR style[LABEL_CCH + 32];
+    StringCchPrintfW(style, ARRAYSIZE(style), L"%s|%d|%08lX|%d", profile->name, profile->color, (unsigned long)artwork, ICON_REVISION);
     return SUCCEEDED(StringCchPrintfW(out, cch, L"%s\\%08lX-%08lX" ICON_EXTENSION, directory,
                                       (unsigned long)Core_HashIgnoringCase(profile->folder),
                                       (unsigned long)Core_HashIgnoringCase(style)));
@@ -621,15 +646,15 @@ static BOOL ProcessEnded(DWORD processId)
 BOOL Icons_Ensure(const ClaudePackage *pkg, const Profile *profile, WCHAR *out, size_t cch)
 {
     WCHAR directory[MAX_PATH], artExe[MAX_PATH];
-    BOOL claudeArt = pkg && pkg->found;
-    if (!IconsDir(directory, ARRAYSIZE(directory)) || !IconFilePath(directory, profile, claudeArt, out, cch)) return FALSE;
+    const DWORD artwork = ClaudeArtExe(pkg, artExe, ARRAYSIZE(artExe)) ? ArtworkHash(artExe) : 0;
+    if (!IconsDir(directory, ARRAYSIZE(directory)) || !IconFilePath(directory, profile, artwork, out, cch)) return FALSE;
     if (Util_FileExists(out)) return TRUE;
     if (!Util_EnsureDir(directory)) return FALSE;
-    if (!claudeArt) return WriteIconFile(out, NULL, profile);
-    if (ClaudeArtExe(pkg, artExe, ARRAYSIZE(artExe)) && WriteIconFile(out, artExe, profile)) return TRUE;
-    /* Claude's artwork could not be read: the manager's, under its own name,
-     * so that Icons_IsStale offers Claude's again later. */
-    return IconFilePath(directory, profile, FALSE, out, cch) && (Util_FileExists(out) || WriteIconFile(out, NULL, profile));
+    if (!artwork) return WriteIconFile(out, NULL, profile);
+    if (WriteIconFile(out, artExe, profile)) return TRUE;
+    /* Claude's artwork could not be read at every size: the manager's, under
+     * its own name, so that Icons_IsStale offers Claude's again later. */
+    return IconFilePath(directory, profile, 0, out, cch) && (Util_FileExists(out) || WriteIconFile(out, NULL, profile));
 }
 
 static HICON PixelsToIcon(const DWORD *pixels, int size)
@@ -745,15 +770,16 @@ static BOOL StaleVisitor(const WCHAR *path, void *context)
 }
 
 /* TRUE when this profile has an icon file other than its current one (its
- * name, color, artwork or drawing changed): its shortcuts, pins and open
+ * name or color, Claude's artwork or the drawing changed): its shortcuts, pins and open
  * windows should get the current icon. The current file may exist already (a
  * watcher makes it for the windows it tags). */
 BOOL Icons_IsStale(const ClaudePackage *pkg, const Profile *profile)
 {
-    WCHAR current[MAX_PATH], directory[MAX_PATH], pattern[MAX_PATH];
+    WCHAR current[MAX_PATH], directory[MAX_PATH], pattern[MAX_PATH], artExe[MAX_PATH];
+    const DWORD artwork = ClaudeArtExe(pkg, artExe, ARRAYSIZE(artExe)) ? ArtworkHash(artExe) : 0;
     StaleSearch search;
-    if (!pkg || !pkg->found || !IconsDir(directory, ARRAYSIZE(directory)) ||
-        !IconFilePath(directory, profile, TRUE, current, ARRAYSIZE(current)) ||
+    if (!artwork || !IconsDir(directory, ARRAYSIZE(directory)) ||
+        !IconFilePath(directory, profile, artwork, current, ARRAYSIZE(current)) ||
         !ProfileIconPattern(directory, profile, FALSE, pattern, ARRAYSIZE(pattern)))
         return FALSE;
     search.current = current;
