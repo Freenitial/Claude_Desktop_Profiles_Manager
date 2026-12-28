@@ -217,8 +217,6 @@ static void CutNames(void)
     Check("a whole name has no ellipsis", wcscmp(text, L"[Work]") == 0);
     Localize_FormatCutName(L"[%s]", L"Work", 2, text, ARRAYSIZE(text));
     Check("a cut name ends with an ellipsis", wcscmp(text, L"[Wo\x2026]") == 0);
-    Localize_FormatCutCaption(L"&Copy [%s]", L"R&D team", 3, text, ARRAYSIZE(text));
-    Check("a caption doubles the name's ampersands after the cut", wcscmp(text, L"&Copy [R&&D\x2026]") == 0);
     Localize_FormatCutName(L"[%s]", L"R&D", 3, text, ARRAYSIZE(text));
     Check("a label keeps the name's ampersands", wcscmp(text, L"[R&D]") == 0);
     for (i = 0; i < ARRAYSIZE(longName) - 1; i++) longName[i] = L'a';

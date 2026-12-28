@@ -4,7 +4,8 @@
  * AppUserModelID, so each profile can be pinned to the taskbar separately.
  * The shortcuts made here are recorded in REG_SHORTCUTS (path: folder), so
  * they follow renames and go with the profile wherever they were put; ours
- * are also looked for where shortcuts usually are.
+ * are also looked for where shortcuts usually are, and where Windows keeps
+ * the ones it makes itself for taskbar buttons.
  */
 #include "app.h"
 #include <knownfolders.h>
@@ -580,12 +581,34 @@ static BOOL SweptLinkVisitor(const WCHAR *path, const LinkInfo *info, void *cont
     return !IsOurs(info, sweep->folder) || sweep->visit(path, info, FALSE, sweep->context);
 }
 
+/* The shortcuts Windows makes itself, each in a folder of `root`: at the
+ * first right click on the button of a window that has none, from what the
+ * window says (its name, icon, command and AppUserModelID). The button then
+ * shows that shortcut's name and icon, which Windows never brings up to
+ * date. FALSE: the visitor stopped. */
+static BOOL VisitButtonLinks(const LinkReader *reader, const WCHAR *root, const PathSet *skipped, LinkVisitor visit, void *context)
+{
+    WCHAR dir[MAX_PATH];
+    WIN32_FIND_DATAW found;
+    HANDLE search = Util_FindFiles(root, L"*", &found, TRUE);
+    BOOL going = TRUE;
+    if (search == INVALID_HANDLE_VALUE) return TRUE;
+    do {
+        if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && found.cFileName[0] != L'.' &&
+            SUCCEEDED(StringCchPrintfW(dir, ARRAYSIZE(dir), L"%s\\%s", root, found.cFileName)))
+            going = VisitFolderLinks(reader, dir, skipped, visit, context);
+    } while (going && FindNextFileW(search, &found));
+    FindClose(search);
+    return going;
+}
+
 /* The folders where our shortcuts are looked for besides the recorded ones. */
-#define SWEEP_DESKTOP    0x1
-#define SWEEP_PROGRAMS   0x2
-#define SWEEP_STARTUP    0x4
-#define SWEEP_START_MENU 0x8   /* our folder in Programs */
-#define SWEEP_ALL        (SWEEP_DESKTOP | SWEEP_PROGRAMS | SWEEP_STARTUP | SWEEP_START_MENU)
+#define SWEEP_DESKTOP    0x01
+#define SWEEP_PROGRAMS   0x02
+#define SWEEP_STARTUP    0x04
+#define SWEEP_START_MENU 0x08   /* our folder in Programs */
+#define SWEEP_BUTTONS    0x10   /* the ones Windows made (VisitButtonLinks) */
+#define SWEEP_ALL        (SWEEP_DESKTOP | SWEEP_PROGRAMS | SWEEP_STARTUP | SWEEP_START_MENU | SWEEP_BUTTONS)
 
 /* Our shortcuts for the profile in `folder` (NULL: for every profile): the
  * recorded ones, then the others in the `sweep` folders. Each is read once,
@@ -618,7 +641,9 @@ static void VisitOurLinks(const WCHAR *folder, DWORD sweep, OurLinkVisitor visit
         if ((sweep & knownSweeps[folderIndex]) && Util_KnownFolder(known[folderIndex], dir, ARRAYSIZE(dir)))
             going = VisitFolderLinks(&reader, dir, &recorded, SweptLinkVisitor, &swept);
     if (going && (sweep & SWEEP_START_MENU) && Shortcut_StartMenuDir(dir, ARRAYSIZE(dir)))
-        VisitFolderLinks(&reader, dir, &recorded, SweptLinkVisitor, &swept);
+        going = VisitFolderLinks(&reader, dir, &recorded, SweptLinkVisitor, &swept);
+    if (going && (sweep & SWEEP_BUTTONS) && Util_KnownFolder(&FOLDERID_ImplicitAppShortcuts, dir, ARRAYSIZE(dir)))
+        VisitButtonLinks(&reader, dir, &recorded, SweptLinkVisitor, &swept);
     if (recorded.paths) HeapFree(GetProcessHeap(), 0, recorded.paths);
     CloseLinkReader(&reader);
 }
@@ -639,8 +664,8 @@ static BOOL AddToList(const WCHAR *path, const LinkInfo *info, BOOL recorded, vo
 }
 
 /* The profile's shortcuts that Claude Desktop Profiles Manager keeps up to
- * date (recorded ones, and ours on the desktop and in the Start menu), taskbar
- * pins excepted. */
+ * date (recorded ones, ours on the desktop and in the Start menu, and
+ * Windows' own for its button), taskbar pins excepted. */
 DWORD Shortcut_ListOurs(const WCHAR *folder, WCHAR (*paths)[MAX_PATH], DWORD capacity)
 {
     LinkList list;

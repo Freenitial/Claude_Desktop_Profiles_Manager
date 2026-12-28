@@ -17,8 +17,7 @@
 #include <wchar.h>
 
 #define REDACTED_URL_CCH   160     /* the start of a link, enough to tell it in the log */
-#define UPDATE_PATIENCE_MS 60000   /* an update takes 2 to 45 s to install (measured) */
-#define UPDATE_RETRY_MS    1000
+#define UPDATE_PATIENCE_MS 120000  /* an update takes 1 to 45 s to install (measured) */
 
 /* The link without its query or fragment, which can hold a sign-in code. */
 static void Redact(const WCHAR *url, WCHAR *out, size_t cch)
@@ -51,17 +50,32 @@ static BOOL StartSelf(const WCHAR *args)
     return Util_SelfExe(exe, ARRAYSIZE(exe)) && Util_Spawn(exe, args, NULL);
 }
 
-static void OpenManager(void)
+BOOL Launcher_OpenManager(void)
 {
-    if (!StartSelf(L"")) Util_Log(L"could not open the manager (error %lu)", GetLastError());
+    if (StartSelf(L"")) return TRUE;
+    Util_Log(L"could not open the manager (error %lu)", GetLastError());
+    return FALSE;
 }
 
-/* Opens the profile from a process of its own, as its shortcuts do: that one
- * can wait for the end of a Claude update. */
-BOOL Launcher_Start(const Profile *p)
+/* Opens the profile, on `session` (NULL for none), from a process of its own,
+ * as its shortcuts do: that one can wait for the end of a Claude update. */
+BOOL Launcher_Start(const Profile *p, const WCHAR *session)
 {
-    WCHAR args[FOLDER_CCH + 16];
-    return SUCCEEDED(StringCchPrintfW(args, ARRAYSIZE(args), L"--launch \"%s\"", p->folder)) && StartSelf(args);
+    WCHAR args[FOLDER_CCH + 80];
+    return SUCCEEDED(StringCchPrintfW(args, ARRAYSIZE(args), L"--launch \"%s\"%s%s", p->folder, session ? L" " : L"", session ? session : L"")) &&
+           StartSelf(args);
+}
+
+/* The installed Claude; when an update leaves none for a moment, the one it
+ * ends with. */
+static BOOL FindClaude(ClaudePackage *pkg)
+{
+    HANDLE held;
+    if (Claude_FindPackage(pkg)) return TRUE;
+    if ((held = ClaudeUpdate_HeldUntil()) == NULL) return FALSE;
+    WaitForSingleObject(held, UPDATE_PATIENCE_MS);
+    CloseHandle(held);
+    return Claude_FindPackage(pkg);
 }
 
 static void ReportMissingClaude(void)
@@ -74,15 +88,25 @@ static void ReportMissingClaude(void)
 /* Opens a profile, with a claude:// link or without, and watches it. Whether
  * its Claude runs is looked at again: the caller's profile can be older, and
  * one quit a moment ago must start with a watcher of its own. A profile about
- * to start first gets the session changes waiting for it (sessionedit.c): its
- * Claude reads its sessions as it starts. */
+ * to start first gets the session changes (sessionedit.c) and the settings
+ * (settings.c) waiting for it: its Claude reads them as it starts. During an
+ * update of Claude it fails with CLAUDE_BEING_UPDATED. */
 HRESULT Launcher_Open(const ClaudePackage *pkg, const Profile *p, const WCHAR *url, DWORD *pid, BOOL *identity)
 {
     Profile watched = *p;
     DWORD launched = 0;
+    HANDLE held;
     HRESULT hr;
+    if (pid) *pid = 0;
     Claude_RefreshRunning(&watched);
-    if (!watched.running) SessionEdit_ApplyPending(NULL, p);
+    if (!watched.running) {
+        if ((held = ClaudeUpdate_HeldUntil()) != NULL) {
+            CloseHandle(held);
+            return CLAUDE_BEING_UPDATED;
+        }
+        SessionEdit_ApplyPending(NULL, p);
+        Settings_ApplyWaiting(p);
+    }
     hr = Claude_Launch(pkg, p, url, &launched, identity);
     if (pid) *pid = launched;
     if (SUCCEEDED(hr)) {
@@ -92,21 +116,42 @@ HRESULT Launcher_Open(const ClaudePackage *pkg, const Profile *p, const WCHAR *u
     return hr;
 }
 
-/* Launcher_Open, tried again while Windows installs a Claude update: it
- * lets no Claude start then. This process has no window to keep waiting. */
+/* Launcher_Open, once the update of Claude that keeps the profile from
+ * starting has ended. This process has no window to keep waiting. */
 static HRESULT OpenAfterUpdate(const ClaudePackage *pkg, const Profile *p, const WCHAR *url, DWORD *pid, BOOL *identity)
 {
-    ULONGLONG deadline = GetTickCount64() + UPDATE_PATIENCE_MS;
-    HRESULT hr;
-    while ((hr = Launcher_Open(pkg, p, url, pid, identity)) == CLAUDE_BEING_UPDATED && GetTickCount64() < deadline) Sleep(UPDATE_RETRY_MS);
+    const ULONGLONG deadline = GetTickCount64() + UPDATE_PATIENCE_MS;
+    HRESULT hr = Launcher_Open(pkg, p, url, pid, identity);
+    ClaudePackage installed;
+    HANDLE held, ended;
+    ULONGLONG now;
+    if (hr != CLAUDE_BEING_UPDATED) return hr;
+    Util_Log(L"%s waits for the end of a Claude update", p->folder);
+    if ((held = ClaudeUpdate_HeldUntil()) != NULL) {
+        WaitForSingleObject(held, UPDATE_PATIENCE_MS);
+        CloseHandle(held);
+    }
+    /* Windows can still refuse the start, or be the only one to: tried at
+     * once first, as the update can have ended before the watch. */
+    ended = ClaudeUpdate_Watch();
+    for (;;) {
+        if (!Claude_FindPackage(&installed)) installed = *pkg;   /* an update leaves none for a moment */
+        hr = Launcher_Open(&installed, p, url, pid, identity);
+        if (hr != CLAUDE_BEING_UPDATED || !ended || (now = GetTickCount64()) >= deadline ||
+            WaitForSingleObject(ended, (DWORD)(deadline - now)) != WAIT_OBJECT_0)
+            break;
+    }
+    ClaudeUpdate_StopWatching();
     return hr;
 }
 
-int Launcher_Run(const WCHAR *folder)
+/* `session` (NULL for none): one of the profile's, opened there. */
+int Launcher_Run(const WCHAR *folder, const WCHAR *session)
 {
+    WCHAR link[URL_CCH];
     ProfileList list;
     ClaudePackage pkg;
-    BOOL identity = FALSE, havePackage = Claude_FindPackage(&pkg);
+    BOOL identity = FALSE, havePackage = FindClaude(&pkg);
     DWORD pid = 0;
     HRESULT hr;
     int i;
@@ -120,20 +165,22 @@ int Launcher_Run(const WCHAR *folder)
         if (Ui_Message(NULL, MB_ICONWARNING | MB_YESNO,
                        TR(L"This shortcut opens the Claude profile \x201C%s\x201D, which no longer exists.\n\nOpen " APP_NAME L"?"),
                        name) == IDYES)
-            OpenManager();
+            Launcher_OpenManager();
         return 1;
     }
     if (!havePackage) {
         ReportMissingClaude();
         return 1;
     }
-    hr = OpenAfterUpdate(&pkg, &list.items[i], NULL, &pid, &identity);
+    if (session && !Core_ResumeLink(session, link, ARRAYSIZE(link))) session = NULL;
+    hr = OpenAfterUpdate(&pkg, &list.items[i], session ? link : NULL, &pid, &identity);
     if (FAILED(hr)) {
         Util_Log(L"could not open %s (0x%08lX)", list.items[i].folder, (unsigned long)hr);
         Ui_Message(NULL, MB_ICONERROR, TR(L"Claude could not be started (error 0x%08lX)."), (unsigned long)hr);
         return 1;
     }
-    Util_Log(L"opened %s (pid %lu)%s", list.items[i].folder, pid, identity ? L"" : L" without package identity");
+    Util_Log(L"opened %s (pid %lu)%s%s%s", list.items[i].folder, pid, session ? L" on session " : L"", session ? session : L"",
+             identity ? L"" : L" without package identity");
     return 0;
 }
 
@@ -181,7 +228,7 @@ int Router_Run(const WCHAR *rawUrl)
         return 1;
     }
     Redact(url, redactedUrl, ARRAYSIZE(redactedUrl));
-    if (!Claude_FindPackage(&pkg)) {
+    if (!FindClaude(&pkg)) {
         ReportMissingClaude();
         return 1;
     }

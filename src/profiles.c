@@ -153,8 +153,8 @@ static void DeleteProfileKey(const WCHAR *folder)
 }
 
 /* What the manager keeps for a profile that is gone: its name and color, the
- * session changes queued for it and the default setting when it names it. A
- * new profile of that name must not inherit them. */
+ * session changes queued for it, its taskbar menu and the default setting
+ * when it names it. A new profile of that name must not inherit them. */
 static void ForgetProfile(const WCHAR *folder)
 {
     WCHAR pending[MAX_PATH], defaultFolder[FOLDER_CCH];
@@ -166,6 +166,7 @@ static void ForgetProfile(const WCHAR *folder)
     if (SessionStore_PendingPath(&gone, pending, ARRAYSIZE(pending)) && !DeleteFileW(pending) &&
         GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
         Util_Log(L"could not delete %s (error %lu)", pending, GetLastError());
+    Recent_Forget(folder);
     if (Util_RegGetString(HKEY_CURRENT_USER, REG_ROOT, VALUE_DEFAULT_PROFILE, defaultFolder, ARRAYSIZE(defaultFolder)) &&
         Core_EqualsI(defaultFolder, folder) &&
         (status = Util_RegDeleteValue(HKEY_CURRENT_USER, REG_ROOT, VALUE_DEFAULT_PROFILE)) != ERROR_SUCCESS)
@@ -295,6 +296,20 @@ void Profiles_Load(ProfileList *list, const ClaudePackage *pkg)
     Claude_UpdateRunning(list);
 }
 
+/* The profiles of `bits` by name: "Personal", "Personal and Work",
+ * "Personal, Work and Test". */
+void Profiles_Names(const ProfileList *list, DWORD bits, WCHAR *out, size_t cch)
+{
+    int p, seen = 0;
+    if (cch) out[0] = 0;
+    for (p = 0; p < list->count; p++) {
+        if (!(bits & (1u << p))) continue;
+        bits &= ~(1u << p);
+        if (seen++) StringCchCatW(out, cch, bits ? TR(L", ") : TR(L" and "));
+        StringCchCatW(out, cch, list->items[p].name);
+    }
+}
+
 int Profiles_Find(const ProfileList *list, const WCHAR *folder)
 {
     int i;
@@ -368,125 +383,7 @@ BOOL Profiles_SetDefault(const WCHAR *folder)
     return FALSE;
 }
 
-/* ------------------------------------------------------- settings copy */
-
-#define SETTINGS_MAX        (1024 * 1024)
-#define SETTINGS_COPY_SLACK 256   /* what a copy adds to the members it takes: braces, commas, a line end */
-#define NESTED_SETTING_MAX  256   /* the one nested member copied, in an object of its own */
-
-typedef enum SettingsCopy { SETTINGS_COPIED, SETTINGS_NOTHING_TO_COPY, SETTINGS_COPY_FAILED } SettingsCopy;
-static const WCHAR *const kSettingsCopyNames[] = { L"copied", L"nothing to copy", L"FAILED" };
-
-/* `json` (a buffer of `cap` bytes holding *len) with `key` set to the value
- * `raw` of `rawLen` bytes; unchanged when it does not fit. */
-static BOOL SetValue(char *json, size_t cap, size_t *len, const char *key, const char *raw, size_t rawLen)
-{
-    char *value = (char *)HeapAlloc(GetProcessHeap(), 0, rawLen + 1), *out = (char *)HeapAlloc(GetProcessHeap(), 0, cap);
-    size_t newLen = 0;
-    BOOL ok = value && out;
-    if (ok) {
-        memcpy(value, raw, rawLen);
-        value[rawLen] = 0;
-        ok = Core_JsonSetMember(json, *len, key, value, out, cap, &newLen);
-        if (ok) {
-            memcpy(json, out, newLen);
-            *len = newLen;
-        }
-    }
-    if (value) HeapFree(GetProcessHeap(), 0, value);
-    if (out) HeapFree(GetProcessHeap(), 0, out);
-    return ok;
-}
-
-/* Writes the members `keys` of the file `name` of one data folder to the
- * same file of another one, which must not exist yet. `nestedIn` puts
- * `nestedKey` under that object (for preferences). SETTINGS_NOTHING_TO_COPY
- * when the file or every member is missing; a failure is logged. */
-static SettingsCopy CopyMembers(const WCHAR *fromDir, const WCHAR *toDir, const WCHAR *name,
-                                const char *const *keys, size_t count, const char *nestedIn, const char *nestedKey)
-{
-    WCHAR from[MAX_PATH], to[MAX_PATH];
-    char *source, *copy, wrapped[NESTED_SETTING_MAX];
-    const char *value, *nested;
-    size_t valueLength, nestedLength, i, cap, copyLength = 2, wrappedLength = 2;
-    DWORD sourceLength = 0, written = 0;
-    HANDLE file;
-    SettingsCopy outcome = SETTINGS_COPY_FAILED;
-    BOOL any = FALSE;
-    if (FAILED(StringCchPrintfW(from, ARRAYSIZE(from), L"%s\\%s", fromDir, name)) ||
-        FAILED(StringCchPrintfW(to, ARRAYSIZE(to), L"%s\\%s", toDir, name))) {
-        Util_Log(L"settings not copied: a path to %s is too long", name);
-        return SETTINGS_COPY_FAILED;
-    }
-    if (Util_QueryPath(from, NULL) == PATH_MISSING) return SETTINGS_NOTHING_TO_COPY;
-    if (Util_FileExists(to)) {
-        Util_Log(L"settings not copied: %s is there already", to);
-        return SETTINGS_COPY_FAILED;
-    }
-    if ((source = Util_ReadFile(from, SETTINGS_MAX, FALSE, &sourceLength)) == NULL) {
-        Util_Log(L"settings not copied: %s cannot be read whole", from);
-        return SETTINGS_COPY_FAILED;
-    }
-    cap = (size_t)sourceLength + SETTINGS_COPY_SLACK;
-    if ((copy = (char *)HeapAlloc(GetProcessHeap(), 0, cap)) == NULL) {
-        Util_Log(L"settings not copied to %s: out of memory", to);
-    } else {
-        /* Room is kept for the line end. */
-        memcpy(copy, "{}", 2);
-        for (i = 0; i < count; i++)
-            if (Core_JsonMember(source, sourceLength, keys[i], &value, &valueLength) &&
-                SetValue(copy, cap - 1, &copyLength, keys[i], value, valueLength))
-                any = TRUE;
-        if (nestedIn && Core_JsonMember(source, sourceLength, nestedIn, &nested, &nestedLength) &&
-            Core_JsonMember(nested, nestedLength, nestedKey, &value, &valueLength)) {
-            memcpy(wrapped, "{}", 2);
-            if (SetValue(wrapped, sizeof wrapped, &wrappedLength, nestedKey, value, valueLength) &&
-                SetValue(copy, cap - 1, &copyLength, nestedIn, wrapped, wrappedLength))
-                any = TRUE;
-        }
-        if (!any) {
-            outcome = SETTINGS_NOTHING_TO_COPY;
-        } else {
-            copy[copyLength++] = '\n';
-            file = CreateFileW(to, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (file == INVALID_HANDLE_VALUE) {
-                Util_Log(L"settings not copied: %s cannot be created (error %lu)", to, GetLastError());
-            } else {
-                BOOL whole = WriteFile(file, copy, (DWORD)copyLength, &written, NULL) && written == (DWORD)copyLength;
-                DWORD error = GetLastError();
-                CloseHandle(file);
-                if (whole) {
-                    outcome = SETTINGS_COPIED;
-                } else {
-                    Util_Log(L"settings not copied: %s cannot be written (error %lu)", to, error);
-                    DeleteFileW(to);
-                }
-            }
-        }
-        HeapFree(GetProcessHeap(), 0, copy);
-    }
-    HeapFree(GetProcessHeap(), 0, source);
-    return outcome;
-}
-
-/* A new profile starts with the settings of another one that are not tied to
- * its account: MCP servers, notification-area icon, hardware acceleration,
- * language and theme. Never its sign-in. */
-void Profiles_CopySettings(const Profile *from, const Profile *to)
-{
-    static const char *const desktop[] = { "mcpServers", "isHardwareAccelerationDisabled" };
-    static const char *const app[] = { "locale", "userThemeMode" };
-    SettingsCopy desktopOutcome, appOutcome;
-    if (!from->storageDir[0] || !to->storageDir[0]) {
-        Util_Log(L"could not copy settings of %s to %s: profile storage is unavailable", from->folder, to->folder);
-        return;
-    }
-    desktopOutcome = CopyMembers(from->storageDir, to->storageDir, CLAUDE_DESKTOP_SETTINGS, desktop, ARRAYSIZE(desktop),
-                                 "preferences", "menuBarEnabled");
-    appOutcome = CopyMembers(from->storageDir, to->storageDir, CLAUDE_APP_SETTINGS, app, ARRAYSIZE(app), NULL, NULL);
-    Util_Log(L"settings of %s for %s: desktop settings %s, app settings %s", from->folder, to->folder,
-             kSettingsCopyNames[desktopOutcome], kSettingsCopyNames[appOutcome]);
-}
+/* ------------------------------------------------------------- removal */
 
 /* The profile's folder is a junction or directory symlink to one elsewhere. */
 BOOL Profiles_IsLinked(const Profile *profile)

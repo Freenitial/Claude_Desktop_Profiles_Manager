@@ -137,6 +137,33 @@ const WCHAR *Localize_Text(const WCHAR *english)
     return Localize_TranslateAt(Localize_EffectiveLanguage(), english);
 }
 
+/* ------------------------------------------------- what texts are made of */
+
+/* "2.4 GB", "12.0 MB", "3 KB". */
+void Localize_Size(ULONGLONG bytes, WCHAR *out, size_t cch)
+{
+    const ULONGLONG megabyte = 1024ULL * 1024ULL, gigabyte = 1024ULL * megabyte, unit = bytes >= gigabyte ? gigabyte : megabyte;
+    if (bytes < megabyte) StringCchPrintfW(out, cch, TR(L"%lu KB"), (unsigned long)((bytes + 1023) / 1024));
+    else StringCchPrintfW(out, cch, unit == gigabyte ? TR(L"%lu.%lu GB") : TR(L"%lu.%lu MB"), (unsigned long)(bytes / unit),
+                          (unsigned long)((bytes % unit) * 10 / unit));
+}
+
+/* A time in ms since 1970 as the user's short date and time; FALSE for none. */
+BOOL Localize_When(ULONGLONG ms, WCHAR *date, size_t dateCch, WCHAR *time, size_t timeCch)
+{
+    ULARGE_INTEGER ticks;
+    FILETIME fileTime;
+    SYSTEMTIME utc, local;
+    date[0] = time[0] = 0;
+    if (!ms) return FALSE;
+    ticks.QuadPart = ms * (TICKS_PER_SECOND / 1000) + UNIX_EPOCH_TICKS;
+    fileTime.dwLowDateTime = ticks.LowPart;
+    fileTime.dwHighDateTime = ticks.HighPart;
+    return FileTimeToSystemTime(&fileTime, &utc) && SystemTimeToTzSpecificLocalTime(NULL, &utc, &local) &&
+           GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &local, NULL, date, (int)dateCch, NULL) &&
+           GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &local, NULL, time, (int)timeCch);
+}
+
 const WCHAR *Localize_FontFaceAt(int language)
 {
     if (language < 0 || language >= Localize_LanguageCount()) language = 0;
@@ -273,30 +300,13 @@ size_t Localize_ShorterCut(const WCHAR *name, size_t keep)
     return shorter;
 }
 
-/* `caption`: a button's or check box's text, where "&" marks the access key,
- * so the name's own ampersands are doubled (after the cut, which counts the
- * name's characters). */
-static void FormatCut(const WCHAR *format, const WCHAR *name, size_t keep, BOOL caption, WCHAR *text, size_t cch)
-{
-    WCHAR shown[2 * LABEL_CCH + 2];
-    size_t length = wcslen(name), i, n = 0;
-    if (keep > length) keep = length;
-    while (keep >= LABEL_CCH) keep = Localize_ShorterCut(name, keep);
-    for (i = 0; i < keep; i++) {
-        if (caption && name[i] == L'&') shown[n++] = L'&';
-        shown[n++] = name[i];
-    }
-    shown[n] = 0;
-    if (keep < length) StringCchCatW(shown, ARRAYSIZE(shown), L"\x2026");
-    StringCchPrintfW(text, cch, format, shown);
-}
-
 void Localize_FormatCutName(const WCHAR *format, const WCHAR *name, size_t keep, WCHAR *text, size_t cch)
 {
-    FormatCut(format, name, keep, FALSE, text, cch);
-}
-
-void Localize_FormatCutCaption(const WCHAR *format, const WCHAR *name, size_t keep, WCHAR *text, size_t cch)
-{
-    FormatCut(format, name, keep, TRUE, text, cch);
+    WCHAR shown[LABEL_CCH + 1];
+    size_t length = wcslen(name);
+    if (keep > length) keep = length;
+    while (keep >= LABEL_CCH) keep = Localize_ShorterCut(name, keep);
+    StringCchCopyNW(shown, ARRAYSIZE(shown), name, keep);
+    if (keep < length) StringCchCatW(shown, ARRAYSIZE(shown), L"\x2026");
+    StringCchPrintfW(text, cch, format, shown);
 }

@@ -221,18 +221,8 @@ static void CheckInitialFont(HWND dialog, const LayoutFixture *fixture)
 /* The profile table's columns and one row (gui.c sizes the columns later). */
 static void PopulateProfileTable(HWND table, const WCHAR *name)
 {
-    LVCOLUMNW column;
     LVITEMW item;
-    RECT rect;
-    int i;
-    GetClientRect(table, &rect);
-    ZeroMemory(&column, sizeof column);
-    column.mask = LVCF_TEXT | LVCF_WIDTH;
-    for (i = 0; i < 3; i++) {
-        column.pszText = (WCHAR *)TR(Theme_ProfileColumnTitle(i));
-        column.cx = rect.right / 3;
-        ListView_InsertColumn(table, i, &column);
-    }
+    Gui_TitleProfileColumns(table);
     ZeroMemory(&item, sizeof item);
     item.mask = LVIF_TEXT;
     item.pszText = (WCHAR *)name;
@@ -266,6 +256,37 @@ static void PopulateKeptProfiles(HWND dialog, const WCHAR *name, int rows)
     Theme_SmoothView(list);
 }
 
+/* The clean-up window with a conversation, as cleanup.c fills it. */
+static void PopulateConversations(HWND dialog, const WCHAR *name)
+{
+    static const WCHAR *const kTitles[] = { L"Conversation", L"Folder", L"Profile", L"Last used", L"Size" };
+    HWND table = GetDlgItem(dialog, IDC_C_LIST);
+    WCHAR text[256], size[32];
+    LVCOLUMNW column;
+    LVITEMW item;
+    RECT rect;
+    int i;
+    ListView_SetExtendedListViewStyle(table, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    GetClientRect(table, &rect);
+    for (i = 0; i < (int)ARRAYSIZE(kTitles); i++) {
+        ZeroMemory(&column, sizeof column);
+        column.mask = LVCF_TEXT | LVCF_WIDTH;
+        column.pszText = (WCHAR *)TR(kTitles[i]);
+        column.cx = rect.right / (int)ARRAYSIZE(kTitles);
+        ListView_InsertColumn(table, i, &column);
+    }
+    ZeroMemory(&item, sizeof item);
+    item.mask = LVIF_TEXT;
+    item.pszText = L"A private conversation";
+    ListView_InsertItem(table, &item);
+    ListView_SetItemText(table, 0, 2, (WCHAR *)name);
+    Theme_SmoothView(table);
+    Theme_ShowSort(table, 4, TRUE);
+    Localize_Size(123456789012ULL, size, ARRAYSIZE(size));
+    StringCchPrintfW(text, ARRAYSIZE(text), TR(L"Conversations: %d (%s)"), 12345, size);
+    SetDlgItemTextW(dialog, IDC_C_STATUS, text);
+}
+
 /* The status line and its button, and the footer, as gui.c shows them. */
 static void MainCaptions(HWND dialog, const LayoutFixture *fixture)
 {
@@ -293,6 +314,19 @@ static void MainCaptions(HWND dialog, const LayoutFixture *fixture)
     ShowWindow(GetDlgItem(dialog, IDC_UPDATE), fixture->footer != MAIN_FOOTER_CREDITS ? SW_SHOW : SW_HIDE);
 }
 
+/* Windows draws a column's title when its header item says it has one. */
+static BOOL ColumnsShowTitles(HWND table)
+{
+    HWND header = ListView_GetHeader(table);
+    int i, columns = Header_GetItemCount(header);
+    for (i = 0; i < columns; i++) {
+        HDITEMW item = { 0 };
+        item.mask = HDI_FORMAT;
+        if (!Header_GetItem(header, i, &item) || !(item.fmt & HDF_STRING)) return FALSE;
+    }
+    return columns > 0;
+}
+
 static void FillMock(HWND dialog, const LayoutFixture *fixture)
 {
     WCHAR name[LABEL_CCH], text[4096];
@@ -305,6 +339,7 @@ static void FillMock(HWND dialog, const LayoutFixture *fixture)
         StringCchPrintfW(text, ARRAYSIZE(text), TR(L"Shortcuts for \x201C%s\x201D"), name);
         SetDlgItemTextW(dialog, IDC_SC_GROUP, text);
         PopulateProfileTable(GetDlgItem(dialog, IDC_LIST), name);
+        Check(fixture, GetDlgItem(dialog, IDC_LIST), "every column of the profiles shows its title", ColumnsShowTitles(GetDlgItem(dialog, IDC_LIST)));
         break;
     case IDD_PROFILE: {
         HWND combo = GetDlgItem(dialog, IDC_P_COLOR);
@@ -317,8 +352,8 @@ static void FillMock(HWND dialog, const LayoutFixture *fixture)
         StringCchPrintfW(text, ARRAYSIZE(text), TR(L"Data folder: %s%s"), L"%LOCALAPPDATA%\\Claude-Data\\claude_pzs8sxrjxfjjc",
                          TR(L"\nThe regular Claude icon opens this profile."));
         SetDlgItemTextW(dialog, IDC_P_FOLDER, text);
-        StringCchPrintfW(text, ARRAYSIZE(text), TR(L"Copy &settings from \x201C%s\x201D"), name);
-        SetDlgItemTextW(dialog, IDC_P_COPY, text);
+        SendDlgItemMessageW(dialog, IDC_P_COPY_FROM, CB_ADDSTRING, 0, (LPARAM)name);
+        SendDlgItemMessageW(dialog, IDC_P_COPY_FROM, CB_SETCURSEL, 0, 0);
         CheckDlgButton(dialog, IDC_P_STARTUP, BST_CHECKED);
         CheckDlgButton(dialog, IDC_P_COPY, BST_CHECKED);
         CheckDlgButton(dialog, IDC_P_OPEN, BST_CHECKED);
@@ -343,6 +378,9 @@ static void FillMock(HWND dialog, const LayoutFixture *fixture)
         SetDlgItemTextW(dialog, IDC_U_KEEP, text);
         PopulateKeptProfiles(dialog, name, fixture->hiddenCount ? 0 : 1);
         break;
+    case IDD_CLEANUP:
+        PopulateConversations(dialog, name);
+        break;
     }
 }
 
@@ -364,8 +402,6 @@ static void TransitionCaptions(HWND dialog, const LayoutFixture *fixture)
         int color;
         SetWindowTextW(dialog, TR(L"Edit profile"));
         SetDlgItemTextW(dialog, IDC_P_NAME, L"Private profile");
-        StringCchPrintfW(text, ARRAYSIZE(text), TR(L"Copy &settings from \x201C%s\x201D"), L"Private profile");
-        SetDlgItemTextW(dialog, IDC_P_COPY, text);
         SendMessageW(combo, CB_RESETCONTENT, 0, 0);
         for (color = 0; color < PALETTE_SIZE; color++) SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)TR(g_ColorNames[color]));
         SendMessageW(combo, CB_SETCURSEL, 0, 0);
@@ -406,7 +442,7 @@ static void ShowMockSessions(HWND dialog)
 {
     static const int kProfileControls[] = { IDC_LIST, IDC_OPEN, IDC_NEW, IDC_EDIT, IDC_DELETE, IDC_DEFAULT, IDC_NOTE,
                                             IDC_SC_GROUP, IDC_SC_DESKTOP, IDC_SC_SAVEAS, IDC_SC_PIN, IDC_SC_START };
-    static const int kSessionControls[] = { IDC_S_PROFILES, IDC_S_SEARCH, IDC_S_ARCHIVED, IDC_S_TREE, IDC_S_DETAILS };
+    static const int kSessionControls[] = { IDC_S_PROFILES, IDC_S_CLEANUP, IDC_S_SEARCH, IDC_S_ARCHIVED, IDC_S_TREE, IDC_S_DETAILS };
     size_t i;
     for (i = 0; i < ARRAYSIZE(kProfileControls); i++) ShowWindow(GetDlgItem(dialog, kProfileControls[i]), SW_HIDE);
     for (i = 0; i < ARRAYSIZE(kSessionControls); i++) ShowWindow(GetDlgItem(dialog, kSessionControls[i]), SW_SHOW);
@@ -859,7 +895,8 @@ static void CheckText(const LayoutFixture *fixture, HWND control)
         /* Its choices open in a menu (theme.c): the closed box, a drop-down
          * button showing the choice, is what shows. */
         HFONT font = (HFONT)SendMessageW(control, WM_GETFONT, 0, 0);
-        int row, rows = (int)SendMessageW(control, CB_GETCOUNT, 0, 0);
+        /* A profile's name is cut with an ellipsis; the menu shows it whole. */
+        int row, rows = GetDlgCtrlID(control) == IDC_P_COPY_FROM ? 0 : (int)SendMessageW(control, CB_GETCOUNT, 0, 0);
         for (row = 0; row < rows; row++) {
             SendMessageW(control, CB_GETLBTEXT, row, (LPARAM)text);
             Check(fixture, control, "every choice fits the closed drop-down list", Theme_DropDownWidth(control, font, text) <= client.right);
@@ -975,6 +1012,11 @@ static void CheckGeometry(HWND dialog, const LayoutFixture *fixture)
     }
     if (fixture->resource == IDD_MAIN && !fixture->sessions) CheckShortcutRows(dialog, fixture);
     if (fixture->resource == IDD_MAIN) CheckLabelsLevelWithButtons(dialog, fixture);
+    if (fixture->resource == IDD_PROFILE && (GetWindowLongW(GetDlgItem(dialog, IDC_P_COPY_FROM), GWL_STYLE) & WS_VISIBLE)) {
+        RECT box = RelativeRect(dialog, GetDlgItem(dialog, IDC_P_COPY)), list = RelativeRect(dialog, GetDlgItem(dialog, IDC_P_COPY_FROM));
+        int apart = box.top + box.bottom - list.top - list.bottom;
+        Check(fixture, NULL, "a check box is level with the drop-down list beside it", apart >= -1 && apart <= 1);
+    }
 }
 
 /* The table's columns as gui.c sizes them by default, and every Role
@@ -1307,7 +1349,7 @@ static void CheckReopenedModal(HWND owner, LayoutFixture *fixture, const LayoutS
  * fonts, size and controls come back exactly. */
 static void CheckLanguageRoundTrips(void)
 {
-    static const int kResources[] = { IDD_MAIN, IDD_PROFILE, IDD_TITLE, IDD_MESSAGE, IDD_UNINSTALL };
+    static const int kResources[] = { IDD_MAIN, IDD_PROFILE, IDD_TITLE, IDD_MESSAGE, IDD_UNINSTALL, IDD_CLEANUP };
     static const WCHAR *const kVisited[] = { L"zh-CN", L"hi", L"bn", L"ar", L"de" };
     size_t resource, scale, visited;
     int view, round, french = Language(L"fr");
@@ -1389,6 +1431,17 @@ typedef struct HiddenRowsCase {
     const char *name;
 } HiddenRowsCase;
 
+/* A drop-down list has the height Windows gives it for its font, not its
+ * row's: a little less on a scaled monitor, more so at a simulated scale, as
+ * its frame stays the monitor's. */
+static int DropDownSlack(HWND control, int fontScale)
+{
+    WCHAR class[32];
+    RECT rect;
+    if (!GetClassNameW(control, class, ARRAYSIZE(class)) || wcscmp(class, WC_COMBOBOXW) != 0 || !GetWindowRect(control, &rect)) return 0;
+    return (rect.bottom - rect.top) / (fontScale == kFontScales[0] ? 16 : 3);
+}
+
 /* Rows a dialog hides close up, the gap above them kept: the profile dialog
  * without "Copy settings" (no profile to copy), without "Open it now" (no
  * Claude) or without both (a profile edited), the uninstall dialog without
@@ -1397,9 +1450,9 @@ typedef struct HiddenRowsCase {
 static void CheckHiddenRows(void)
 {
     static const HiddenRowsCase kCases[] = {
-        { IDD_PROFILE, IDC_P_STARTUP, IDC_P_OPEN, { IDC_P_COPY, IDC_P_OPEN, 0 }, 2, "the profile dialog without its last check boxes" },
-        { IDD_PROFILE, IDC_P_STARTUP, IDC_P_COPY, { IDC_P_COPY, 0, 0 }, 1, "the profile dialog without Copy settings" },
-        { IDD_PROFILE, IDC_P_COPY, IDC_P_OPEN, { IDC_P_OPEN, 0, 0 }, 1, "the profile dialog without Open it now" },
+        { IDD_PROFILE, IDC_P_STARTUP, IDC_P_OPEN, { IDC_P_COPY, IDC_P_COPY_FROM, IDC_P_OPEN }, 3, "the profile dialog without its last check boxes" },
+        { IDD_PROFILE, IDC_P_STARTUP, IDC_P_COPY_FROM, { IDC_P_COPY, IDC_P_COPY_FROM, 0 }, 2, "the profile dialog without Copy settings" },
+        { IDD_PROFILE, IDC_P_COPY_FROM, IDC_P_OPEN, { IDC_P_OPEN, 0, 0 }, 1, "the profile dialog without Open it now" },
         { IDD_UNINSTALL, IDC_U_KEEP, IDC_U_HINT, { IDC_U_LABEL, IDC_U_LIST, IDC_U_HINT }, 3, "the uninstall dialog without its profiles" },
     };
     size_t i, scale;
@@ -1424,10 +1477,14 @@ static void CheckHiddenRows(void)
             RECT clientWhole, clientClosed, clientAgain;
             LayoutState before, after;
             HWND child, twin;
-            int band = lastWhole.bottom - aboveWhole.bottom, moved = 0, kept = 0, childIndex;
+            const int band = lastWhole.bottom - aboveWhole.bottom;
+            const int slack = DropDownSlack(GetDlgItem(wholeDialog, kCases[i].rowAbove), kFontScales[scale]) +
+                              DropDownSlack(GetDlgItem(wholeDialog, kCases[i].lastHidden), kFontScales[scale]);
+            int shift, moved = 0, kept = 0, childIndex;
             BOOL rowsFollow = TRUE, same = TRUE;
             GetClientRect(wholeDialog, &clientWhole);
             GetClientRect(closedDialog, &clientClosed);
+            shift = clientWhole.bottom - clientClosed.bottom;
             /* The same template: the same controls, in the same order (labels share an id). */
             for (child = GetWindow(closedDialog, GW_CHILD), twin = GetWindow(wholeDialog, GW_CHILD); child && twin;
                  child = GetWindow(child, GW_HWNDNEXT), twin = GetWindow(twin, GW_HWNDNEXT)) {
@@ -1437,16 +1494,16 @@ static void CheckHiddenRows(void)
                 wholeRect = RelativeRect(wholeDialog, twin);
                 if (wholeRect.top >= lastWhole.bottom) {
                     moved++;
-                    if (closedRect.top != wholeRect.top - band) rowsFollow = FALSE;
+                    if (closedRect.top != wholeRect.top - shift) rowsFollow = FALSE;
                 } else {
                     kept++;
                     if (closedRect.top != wholeRect.top) rowsFollow = FALSE;
                 }
             }
-            StringCchPrintfA(name, ARRAYSIZE(name), "%s moves the rows below them up by their band, from the row above them", kCases[i].name);
-            Check(&closed, NULL, name, band > 0 && moved > 0 && kept > 0 && rowsFollow);
-            StringCchPrintfA(name, ARRAYSIZE(name), "%s is shorter by that band", kCases[i].name);
-            Check(&closed, NULL, name, clientWhole.bottom - clientClosed.bottom == band);
+            StringCchPrintfA(name, ARRAYSIZE(name), "%s moves the rows below them up by as much as it is shorter", kCases[i].name);
+            Check(&closed, NULL, name, moved > 0 && kept > 0 && rowsFollow);
+            StringCchPrintfA(name, ARRAYSIZE(name), "%s is shorter by their band, from the row above them", kCases[i].name);
+            Check(&closed, NULL, name, band > 0 && abs(shift - band) <= slack);
             ReadLayout(closedDialog, &before);
             Theme_FitDialog(closedDialog);
             ReadLayout(closedDialog, &after);
@@ -1465,7 +1522,7 @@ static void CheckHiddenRows(void)
 /* The dialogs other than the manager window, in every language and scale. */
 static void CheckDialogs(void)
 {
-    static const int kResources[] = { IDD_PROFILE, IDD_TITLE, IDD_MESSAGE, IDD_UNINSTALL };
+    static const int kResources[] = { IDD_PROFILE, IDD_TITLE, IDD_MESSAGE, IDD_UNINSTALL, IDD_CLEANUP };
     size_t resource, scale;
     int language;
     for (language = 0; language < Localize_LanguageCount(); language++)

@@ -12,7 +12,9 @@
  * transcripts: the ones it went on from). A row here is one transcript, with
  * the entries of each profile that lists it. Claude only shows the entries of
  * the account signed in and of the organization in use there (config.json,
- * lastKnownAccountUuid and lastActiveOrgUuid).
+ * lastKnownAccountUuid and lastActiveOrgUuid). Deleting conversations looks at
+ * all of them (SessionStore_LoadAll): the entries of every account, and the
+ * transcripts no entry names.
  *
  * Paths are kept as Claude writes them. They can be longer than MAX_PATH (a
  * long project folder name, a long user name): the file functions get them
@@ -37,11 +39,14 @@
 #define INDEX_FIRST_SLOTS           128   /* the row index, kept at most half full, starts with these */
 #define TITLE_SOURCE_CCH            16    /* "user" or "auto" */
 #define START_TIME_CCH              32    /* a FILETIME in decimal */
+#define TRANSCRIPT_PIECE_BYTES      (64u * 1024u)   /* read at each end of a transcript to describe it */
+#define ISO_TIME_CCH                40
 
 typedef struct Transcript {
     WCHAR     id[SESSION_ID_CCH];
     WCHAR     path[LONG_PATH_CCH];
     ULONGLONG bytes;
+    BOOL      named;                  /* by an entry: its session's, or one it went on from */
 } Transcript;
 
 typedef struct Transcripts {
@@ -107,17 +112,9 @@ static BOOL MemberString(const char *json, size_t length, const char *key, WCHAR
 static void MemberText(const char *json, size_t length, const char *key, WCHAR *out, size_t cch)
 {
     const char *value;
-    size_t valueLength, keep;
-    WCHAR *whole;
-    if (MemberString(json, length, key, out, cch) || !Core_JsonMember(json, length, key, &value, &valueLength)) return;
-    /* A JSON string decodes to at most one character per byte. */
-    whole = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (valueLength + 1) * sizeof(WCHAR));
-    if (whole && Core_JsonString(value, valueLength, whole, valueLength + 1)) {
-        keep = min(wcslen(whole), cch - 1);
-        if (keep > 0 && IS_HIGH_SURROGATE(whole[keep - 1])) keep--;
-        StringCchCopyNW(out, cch, whole, keep);
-    }
-    if (whole) HeapFree(GetProcessHeap(), 0, whole);
+    size_t valueLength;
+    out[0] = 0;
+    if (Core_JsonMember(json, length, key, &value, &valueLength)) Core_JsonText(value, valueLength, out, cch);
 }
 
 static BOOL MemberTrue(const char *json, size_t length, const char *key)
@@ -255,6 +252,97 @@ static const Transcript *FindTranscript(const Transcripts *transcripts, const WC
         hit = best;
     }
     return hit;
+}
+
+/* The transcript `id`, in whatever folder, is one an entry names. */
+static void NameTranscript(Transcripts *transcripts, const WCHAR *id)
+{
+    const Transcript *hit = FindTranscript(transcripts, id);
+    int at, i;
+    if (!hit) return;
+    at = (int)(hit - transcripts->items);
+    for (i = at; i >= 0 && Core_EqualsI(transcripts->items[i].id, id); i--) transcripts->items[i].named = TRUE;
+    for (i = at + 1; i < transcripts->count && Core_EqualsI(transcripts->items[i].id, id); i++) transcripts->items[i].named = TRUE;
+}
+
+/* The first thing the user asked, in the first lines of a transcript; a
+ * command, or what Claude Code adds to a message (between tags), only when
+ * there is nothing else. */
+static void FirstPrompt(const char *text, size_t length, WCHAR *out, size_t cch)
+{
+    WCHAR prompt[SESSION_TITLE_CCH];
+    const char *line = text, *end = text + length, *next, *value, *content;
+    size_t valueLength, contentLength, start;
+    out[0] = 0;
+    for (; line < end; line = next) {
+        next = (const char *)memchr(line, '\n', (size_t)(end - line));
+        if (!next) return;   /* the last line of the piece can be cut */
+        next++;
+        valueLength = (size_t)(next - line) - 1;
+        if (!Core_JsonMember(line, valueLength, "type", &value, &contentLength) || contentLength != 6 || memcmp(value, "\"user\"", 6) != 0 ||
+            MemberTrue(line, valueLength, "isMeta") || !Core_JsonMember(line, valueLength, "message", &value, &contentLength) ||
+            !Core_JsonMember(value, contentLength, "content", &content, &valueLength))
+            continue;
+        if (!Core_JsonText(content, valueLength, prompt, ARRAYSIZE(prompt)) &&
+            !Core_JsonFindString(content, valueLength, "text", FALSE, prompt, ARRAYSIZE(prompt)))
+            continue;
+        start = wcsspn(prompt, L" \t\r\n");
+        if (!prompt[start] || (prompt[start] == L'<' && out[0])) continue;
+        StringCchCopyW(out, cch, prompt + start);
+        if (prompt[start] != L'<') return;
+    }
+}
+
+/* What a transcript no entry names says of its session, read at both its
+ * ends: the title Claude gives a conversation it finds on disk (one someone
+ * gave it, else one Claude gave it, else the last prompt or summary, else the
+ * first prompt), its folder and when it was last used. */
+static void DescribeTranscript(const Transcript *transcript, SessionRow *row)
+{
+    static const struct { const char *key; BOOL head; } kTitles[] = {
+        { "customTitle", FALSE }, { "customTitle", TRUE }, { "aiTitle", FALSE }, { "aiTitle", TRUE }, { "lastPrompt", FALSE }, { "summary", FALSE }
+    };
+    WCHAR when[ISO_TIME_CCH], *at;
+    DWORD headLength = 0, tailLength = 0;
+    char *head = Util_ReadStart(transcript->path, TRANSCRIPT_PIECE_BYTES, &headLength);
+    char *tail = Util_ReadFile(transcript->path, TRANSCRIPT_PIECE_BYTES, TRUE, &tailLength);
+    WIN32_FILE_ATTRIBUTE_DATA file;
+    WCHAR extended[LONG_PATH_CCH];
+    size_t i;
+    for (i = 0; i < ARRAYSIZE(kTitles) && !row->title[0]; i++) {
+        const char *piece = kTitles[i].head ? head : tail;
+        if (piece) Core_JsonFindString(piece, kTitles[i].head ? headLength : tailLength, kTitles[i].key, TRUE, row->title, ARRAYSIZE(row->title));
+    }
+    if (!row->title[0] && head) FirstPrompt(head, headLength, row->title, ARRAYSIZE(row->title));
+    for (at = row->title; *at; at++)
+        if (*at < L' ') *at = L' ';
+    if (!(head && Core_JsonFindString(head, headLength, "cwd", FALSE, row->cwd, ARRAYSIZE(row->cwd))) && tail)
+        Core_JsonFindString(tail, tailLength, "cwd", FALSE, row->cwd, ARRAYSIZE(row->cwd));
+    if (tail && Core_JsonFindString(tail, tailLength, "timestamp", TRUE, when, ARRAYSIZE(when))) row->lastActivity = Core_IsoTimeMs(when);
+    if (!row->lastActivity && Util_ExtendedPath(transcript->path, extended, ARRAYSIZE(extended)) &&
+        GetFileAttributesExW(extended, GetFileExInfoStandard, &file))
+        row->lastActivity = Util_FileTimeMs(&file.ftLastWriteTime);
+    if (head) HeapFree(GetProcessHeap(), 0, head);
+    if (tail) HeapFree(GetProcessHeap(), 0, tail);
+}
+
+/* Session `id` has its transcript in a project folder. */
+BOOL SessionStore_HasTranscript(const WCHAR *id)
+{
+    WCHAR root[LONG_PATH_CCH], file[LONG_PATH_CCH], extended[LONG_PATH_CCH];
+    WIN32_FIND_DATAW project;
+    HANDLE projects;
+    BOOL found = FALSE;
+    if (!Core_IsUuid(id) || !SessionStore_ProjectsDir(root, ARRAYSIZE(root)) ||
+        (projects = Util_FindFiles(root, L"*", &project, TRUE)) == INVALID_HANDLE_VALUE)
+        return FALSE;
+    do {
+        found = (project.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && project.cFileName[0] != L'.' &&
+                SUCCEEDED(StringCchPrintfW(file, ARRAYSIZE(file), L"%s\\%s\\%s" TRANSCRIPT_EXTENSION, root, project.cFileName, id)) &&
+                Util_ExtendedPath(file, extended, ARRAYSIZE(extended)) && Util_FileExists(extended);
+    } while (!found && FindNextFileW(projects, &project));
+    FindClose(projects);
+    return found;
 }
 
 /* ---------------------------------------------------------------- entries */
@@ -522,35 +610,63 @@ static BOOL AddOtherTranscripts(SessionSet *set, SessionEntry *entry, const char
     return TRUE;
 }
 
+/* A row for session `key`, listed by no profile yet; -1 without memory. */
+static int AddRow(SessionSet *set, const WCHAR *key, const Transcript *transcript)
+{
+    SessionRow *rows = (SessionRow *)Grow(set->rows, &set->rowCap, set->rowCount + 1, sizeof *set->rows), *added;
+    if (!rows) return -1;
+    set->rows = rows;
+    added = &set->rows[set->rowCount++];
+    ZeroMemory(added, sizeof *added);
+    StringCchCopyW(added->key, ARRAYSIZE(added->key), key);
+    FillMemory(added->entry, sizeof added->entry, 0xFF);   /* -1: not listed */
+    added->transcript = transcript != NULL;
+    if (transcript) {
+        added->transcriptBytes = transcript->bytes;
+        StringCchCopyW(added->transcriptPath, ARRAYSIZE(added->transcriptPath), transcript->path);
+    }
+    IndexRow(set, set->rowCount - 1);
+    return set->rowCount - 1;
+}
+
+/* Of a session's two entries in one profile, the one Claude goes on with: in
+ * the account in use, then the latest. */
+static BOOL GoesOnWith(const SessionEntry *entry, const SessionEntry *other)
+{
+    return entry->otherAccount != other->otherAccount ? other->otherAccount : entry->lastActivity > other->lastActivity;
+}
+
 /* Adds an entry of profile `profile` to the row of its session, made when it
  * is the session's first. */
-static EntryOutcome AddEntry(SessionSet *set, int profile, const WCHAR *file, const char *json, size_t length,
-                             const Transcripts *transcripts)
+static EntryOutcome AddEntry(SessionSet *set, int profile, BOOL otherAccount, const WCHAR *file, const char *json, size_t length,
+                             Transcripts *transcripts)
 {
     SessionEntry entry;
     WCHAR cliSessionId[SESSION_ID_CCH], titleSource[TITLE_SOURCE_CCH], cwd[MAX_PATH], originCwd[MAX_PATH];
     const WCHAR *key;
+    const SessionEntryKind kind = Core_SessionEntryKind(json, length);
     SessionEntry *entries;
-    SessionRow *rows;
-    int row, added, listed;
+    int row, added, listed, i;
 
     ZeroMemory(&entry, sizeof entry);
+    if (kind == ENTRY_NOT_SESSION ||
+        ((!MemberString(json, length, "sessionId", entry.localId, ARRAYSIZE(entry.localId)) || !entry.localId[0]) && kind == ENTRY_LOCAL)) {
+        set->source[profile].unreadable++;
+        return ENTRY_BROKEN;
+    }
+    MemberString(json, length, "cliSessionId", cliSessionId, ARRAYSIZE(cliSessionId));
+    key = cliSessionId[0] ? cliSessionId : entry.localId;
+    if (!AddOtherTranscripts(set, &entry, json, length, key)) return ENTRY_NO_MEMORY;
+    NameTranscript(transcripts, key);
+    for (i = 0; i < entry.otherTranscriptCount; i++) NameTranscript(transcripts, set->otherTranscriptIds[entry.firstOtherTranscript + i]);
     /* A session run over SSH, in WSL or moved to the cloud keeps its
      * conversation elsewhere: only this PC's sessions are listed. */
-    switch (Core_SessionEntryKind(json, length)) {
-    case ENTRY_ELSEWHERE:
+    if (kind == ENTRY_ELSEWHERE) {
+        set->otherTranscriptCount = entry.firstOtherTranscript;
         set->source[profile].elsewhere++;
         return ENTRY_COUNTED;
-    case ENTRY_NOT_SESSION:
-        set->source[profile].unreadable++;
-        return ENTRY_BROKEN;
-    case ENTRY_LOCAL:
-        break;
     }
-    if (!MemberString(json, length, "sessionId", entry.localId, ARRAYSIZE(entry.localId)) || !entry.localId[0]) {
-        set->source[profile].unreadable++;
-        return ENTRY_BROKEN;
-    }
+    entry.otherAccount = otherAccount;
     StringCchCopyW(entry.file, ARRAYSIZE(entry.file), file);
     MemberText(json, length, "title", entry.title, ARRAYSIZE(entry.title));
     MemberString(json, length, "titleSource", titleSource, ARRAYSIZE(titleSource));
@@ -560,37 +676,21 @@ static EntryOutcome AddEntry(SessionSet *set, int profile, const WCHAR *file, co
     entry.lastActivity = MemberNumber(json, length, "lastActivityAt");
     entry.pendingStar = -1;
     entry.duplicate = -1;
-    MemberString(json, length, "cliSessionId", cliSessionId, ARRAYSIZE(cliSessionId));
     MemberString(json, length, "cwd", cwd, ARRAYSIZE(cwd));
     MemberString(json, length, "originCwd", originCwd, ARRAYSIZE(originCwd));
-    key = cliSessionId[0] ? cliSessionId : entry.localId;
-    if (!AddOtherTranscripts(set, &entry, json, length, key)) return ENTRY_NO_MEMORY;
 
     entries = (SessionEntry *)Grow(set->entries, &set->entryCap, set->entryCount + 1, sizeof *set->entries);
     if (!entries) return ENTRY_NO_MEMORY;
     set->entries = entries;
     row = SessionStore_FindRow(set, key);
-    if (row < 0) {
-        const Transcript *transcript = cliSessionId[0] ? FindTranscript(transcripts, cliSessionId) : NULL;
-        rows = (SessionRow *)Grow(set->rows, &set->rowCap, set->rowCount + 1, sizeof *set->rows);
-        if (!rows) return ENTRY_NO_MEMORY;
-        set->rows = rows;
-        row = set->rowCount++;
-        ZeroMemory(&set->rows[row], sizeof set->rows[row]);
-        StringCchCopyW(set->rows[row].key, ARRAYSIZE(set->rows[row].key), key);
-        FillMemory(set->rows[row].entry, sizeof set->rows[row].entry, 0xFF);   /* -1: not listed */
-        set->rows[row].transcript = transcript != NULL;
-        set->rows[row].transcriptBytes = transcript ? transcript->bytes : 0;
-        if (transcript) StringCchCopyW(set->rows[row].transcriptPath, ARRAYSIZE(set->rows[row].transcriptPath), transcript->path);
-        IndexRow(set, row);
-    }
-    /* The same session twice in one profile: the row names the latest entry,
-     * the one Claude goes on with; the others follow it, changed with it. */
+    if (row < 0 && (row = AddRow(set, key, cliSessionId[0] ? FindTranscript(transcripts, cliSessionId) : NULL)) < 0) return ENTRY_NO_MEMORY;
+    /* The same session twice in one profile: the row names the entry Claude
+     * goes on with; the others follow it, changed with it. */
     added = set->entryCount++;
     listed = set->rows[row].entry[profile];
     if (listed < 0) {
         set->rows[row].entry[profile] = added;
-    } else if (entry.lastActivity > set->entries[listed].lastActivity) {
+    } else if (GoesOnWith(&entry, &set->entries[listed])) {
         entry.duplicate = listed;
         set->rows[row].entry[profile] = added;
     } else {
@@ -660,28 +760,17 @@ static void LogSource(const Profile *p, const SessionSource *source)
              environment ? L"; Claude Code variables set in Claude's settings (a CLAUDE_CONFIG_DIR there is not followed)" : L"");
 }
 
-/* One profile's entries. Complete when an entries folder was found and
- * listed to its end, and every entry in it read as one: an entry Claude cut
- * short leaves it partial, as one that cannot be read. */
-static EntriesRead LoadProfileEntries(SessionSet *set, int profile, const Transcripts *transcripts, HANDLE cancel)
+/* The entries in folder `dir`, one organization's in one account of profile
+ * `profile` (`otherAccount`: not the ones in use). Complete when the folder
+ * was listed to its end and every entry in it read as one: an entry Claude
+ * cut short leaves it partial, as one that cannot be read. */
+static EntriesRead ReadEntries(SessionSet *set, int profile, const WCHAR *dir, BOOL otherAccount, Transcripts *transcripts, HANDLE cancel)
 {
     WCHAR path[LONG_PATH_CCH];
-    const Profile *p = &set->profiles.items[profile];
     SessionSource *source = &set->source[profile];
     WIN32_FIND_DATAW found;
-    HANDLE entries;
     EntriesRead read = ENTRIES_COMPLETE;
-    BOOL located = TRUE;
-    if (!EntriesDir(p, source->entriesDir, ARRAYSIZE(source->entriesDir), &source->signedIn, cancel)) {
-        source->entriesDir[0] = 0;
-        located = FALSE;
-    }
-    /* A read cancelled while looking for the folder found nothing to tell. */
-    if (Cancelled(cancel)) return ENTRIES_PARTIAL;
-    LogSource(p, source);
-    if (!located) return ENTRIES_PARTIAL;
-    if (!Core_ScratchDirFor(p->dataDir, source->entriesDir, source->scratchDir, ARRAYSIZE(source->scratchDir))) source->scratchDir[0] = 0;
-    entries = Util_FindFiles(source->entriesDir, L"local_*.json", &found, FALSE);
+    HANDLE entries = Util_FindFiles(dir, L"local_*.json", &found, FALSE);
     if (entries == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND ? ENTRIES_COMPLETE : ENTRIES_PARTIAL;
     do {
         DWORD length;
@@ -692,13 +781,13 @@ static EntriesRead LoadProfileEntries(SessionSet *set, int profile, const Transc
             break;
         }
         if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (FAILED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\%s", source->entriesDir, found.cFileName)) ||
+        if (FAILED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\%s", dir, found.cFileName)) ||
             (json = Util_ReadFile(path, SESSION_ENTRY_MAX_BYTES, FALSE, &length)) == NULL) {
             source->unreadable++;
             read = ENTRIES_PARTIAL;
             continue;
         }
-        outcome = AddEntry(set, profile, path, json, length, transcripts);
+        outcome = AddEntry(set, profile, otherAccount, path, json, length, transcripts);
         HeapFree(GetProcessHeap(), 0, json);
         if (outcome == ENTRY_NO_MEMORY) {
             read = ENTRIES_NO_MEMORY;
@@ -709,6 +798,55 @@ static EntriesRead LoadProfileEntries(SessionSet *set, int profile, const Transc
     if (read == ENTRIES_COMPLETE && GetLastError() != ERROR_NO_MORE_FILES) read = ENTRIES_PARTIAL;
     FindClose(entries);
     return read;
+}
+
+/* One profile's entries: those Claude shows there. */
+static EntriesRead LoadProfileEntries(SessionSet *set, int profile, Transcripts *transcripts, HANDLE cancel)
+{
+    const Profile *p = &set->profiles.items[profile];
+    SessionSource *source = &set->source[profile];
+    BOOL located = EntriesDir(p, source->entriesDir, ARRAYSIZE(source->entriesDir), &source->signedIn, cancel);
+    if (!located) source->entriesDir[0] = 0;
+    /* A read cancelled while looking for the folder found nothing to tell. */
+    if (Cancelled(cancel)) return ENTRIES_PARTIAL;
+    LogSource(p, source);
+    if (!located) return ENTRIES_PARTIAL;
+    if (!Core_ScratchDirFor(p->dataDir, source->entriesDir, source->scratchDir, ARRAYSIZE(source->scratchDir))) source->scratchDir[0] = 0;
+    return ReadEntries(set, profile, source->entriesDir, FALSE, transcripts, cancel);
+}
+
+/* The entries of the profile's other accounts and organizations: `dir` holds
+ * the accounts' folders (`depth` 2), or one account's organizations (1). */
+static EntriesRead LoadOtherAccounts(SessionSet *set, int profile, const WCHAR *dir, int depth, Transcripts *transcripts, HANDLE cancel)
+{
+    WCHAR child[LONG_PATH_CCH];
+    WIN32_FIND_DATAW found;
+    EntriesRead read = ENTRIES_COMPLETE;
+    HANDLE find = Util_FindFiles(dir, L"*", &found, TRUE);
+    if (find == INVALID_HANDLE_VALUE) return ENTRIES_COMPLETE;
+    do {
+        if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || found.cFileName[0] == L'.' ||
+            FAILED(StringCchPrintfW(child, ARRAYSIZE(child), L"%s\\%s", dir, found.cFileName)))
+            continue;
+        if (depth > 1) read = LoadOtherAccounts(set, profile, child, depth - 1, transcripts, cancel);
+        else if (!Core_PathEquals(child, set->source[profile].entriesDir)) read = ReadEntries(set, profile, child, TRUE, transcripts, cancel);
+    } while (read != ENTRIES_NO_MEMORY && !Cancelled(cancel) && FindNextFileW(find, &found));
+    FindClose(find);
+    return read;
+}
+
+/* A row for each transcript no entry names. FALSE without memory. */
+static BOOL AddUnlisted(SessionSet *set, const Transcripts *transcripts, HANDLE cancel)
+{
+    int i, row;
+    for (i = 0; i < transcripts->count && !Cancelled(cancel); i++) {
+        const Transcript *transcript = &transcripts->items[i];
+        if (transcript->named || !Core_IsUuid(transcript->id) || (i > 0 && Core_EqualsI(transcript->id, transcripts->items[i - 1].id))) continue;
+        transcript = FindTranscript(transcripts, transcript->id);   /* the largest, when it is there twice */
+        if ((row = AddRow(set, transcript->id, transcript)) < 0) return FALSE;
+        DescribeTranscript(transcript, &set->rows[row]);
+    }
+    return TRUE;
 }
 
 /* ------------------------------------------------- the other transcripts */
@@ -750,12 +888,13 @@ const WCHAR **SessionStore_TranscriptIds(const SessionSet *set, int row, int *co
 /* `id` belongs to a session other than row `row`'s that profile `profile`
  * lists (any profile when -1): its transcript, one of its other transcripts,
  * or the own id of one of its entries. Claude keeps what such an id names
- * for that session. */
-BOOL SessionStore_ClaimedByOther(const SessionSet *set, int row, int profile, const WCHAR *id)
+ * for that session. `going` (by row, NULL for none): the sessions deleted
+ * together with that one, which claim nothing any more. */
+BOOL SessionStore_ClaimedByOther(const SessionSet *set, int row, const BOOL *going, int profile, const WCHAR *id)
 {
     int r, p, entry, i;
     for (r = 0; r < set->rowCount; r++) {
-        if (r == row || (profile >= 0 && set->rows[r].entry[profile] < 0)) continue;
+        if (r == row || (going && going[r]) || (profile >= 0 && set->rows[r].entry[profile] < 0)) continue;
         if (Core_EqualsI(set->rows[r].key, id)) return TRUE;
         for (p = 0; p < set->profiles.count; p++)
             for (entry = set->rows[r].entry[p]; entry >= 0; entry = set->entries[entry].duplicate) {
@@ -777,7 +916,7 @@ static void AddOtherTranscriptBytes(SessionSet *set, const Transcripts *transcri
         if (!HasOtherTranscripts(set, r) || (ids = SessionStore_TranscriptIds(set, r, &count)) == NULL) continue;
         for (i = 0; i < count; i++) {
             const Transcript *other;
-            if (Core_EqualsI(ids[i], set->rows[r].key) || SessionStore_ClaimedByOther(set, r, -1, ids[i])) continue;
+            if (Core_EqualsI(ids[i], set->rows[r].key) || SessionStore_ClaimedByOther(set, r, NULL, -1, ids[i])) continue;
             if ((other = FindTranscript(transcripts, ids[i])) != NULL) set->rows[r].transcriptBytes += other->bytes;
         }
         HeapFree(GetProcessHeap(), 0, (void *)ids);
@@ -929,52 +1068,47 @@ static DWORD ProfilesRunning(const ProfileList *profiles, DWORD parent)
     return running;
 }
 
+/* The row whose entries name `id` among their other transcripts, -1 for none. */
+static int RowNaming(const SessionSet *set, const WCHAR *id)
+{
+    int r, p, entry, i;
+    for (r = 0; r < set->rowCount; r++)
+        for (p = 0; p < set->profiles.count; p++)
+            for (entry = set->rows[r].entry[p]; entry >= 0; entry = set->entries[entry].duplicate)
+                for (i = 0; i < set->entries[entry].otherTranscriptCount; i++)
+                    if (Core_EqualsI(set->otherTranscriptIds[set->entries[entry].firstOtherTranscript + i], id)) return r;
+    return -1;
+}
+
 static void MarkLive(void *context, const WCHAR *sessionId, DWORD parent)
 {
     SessionSet *set = (SessionSet *)context;
     DWORD running = ProfilesRunning(&set->profiles, parent);
-    int row;
-    if (running && (row = SessionStore_FindRow(set, sessionId)) >= 0) set->rows[row].live |= running;
+    int row = SessionStore_FindRow(set, sessionId);
+    if (row < 0 && (row = RowNaming(set, sessionId)) < 0) return;
+    set->rows[row].live |= running;
+    if (!running) set->rows[row].liveOutside = TRUE;
 }
 
-/* Which profiles run each session now: a live Claude Code whose parent is a
- * profile's Claude. */
-static void LoadLive(SessionSet *set, HANDLE cancel)
+/* Who runs each session now: a live Claude Code's parent is the Claude of a
+ * profile, or it was started outside (looked for only when `outside`). */
+static void LoadLive(SessionSet *set, BOOL outside, HANDLE cancel)
 {
     int p;
     for (p = 0; p < set->profiles.count && !set->profiles.items[p].running; p++) {}
-    if (p < set->profiles.count) VisitLiveSessions(MarkLive, set, cancel);
+    if (outside || p < set->profiles.count) VisitLiveSessions(MarkLive, set, cancel);
 }
 
-typedef struct RunningSearch {
-    const ProfileList *profiles;
-    const WCHAR       *sessionId;
-    DWORD              running;   /* the profiles whose Claude runs it */
-    BOOL               outside;   /* a Claude Code no profile started runs it */
-} RunningSearch;
-
-static void FindRunning(void *context, const WCHAR *sessionId, DWORD parent)
+/* Which profiles run, and who runs each session of `set`, as they are now. */
+void SessionStore_UpdateLive(SessionSet *set)
 {
-    RunningSearch *search = (RunningSearch *)context;
-    DWORD running;
-    if (!Core_EqualsI(sessionId, search->sessionId)) return;
-    running = ProfilesRunning(search->profiles, parent);
-    search->running |= running;
-    if (!running) search->outside = TRUE;
-}
-
-/* The profiles of `profiles` (with their running state as it is now) whose
- * Claude runs session `sessionId` now; `outside` tells whether a Claude Code
- * that none of them started runs it (in a terminal, for example). */
-DWORD SessionStore_RunningNow(const ProfileList *profiles, const WCHAR *sessionId, BOOL *outside)
-{
-    RunningSearch search;
-    ZeroMemory(&search, sizeof search);
-    search.profiles = profiles;
-    search.sessionId = sessionId;
-    VisitLiveSessions(FindRunning, &search, NULL);
-    *outside = search.outside;
-    return search.running;
+    int r;
+    Claude_UpdateRunning(&set->profiles);
+    for (r = 0; r < set->rowCount; r++) {
+        set->rows[r].live = 0;
+        set->rows[r].liveOutside = FALSE;
+    }
+    VisitLiveSessions(MarkLive, set, NULL);
 }
 
 /* ----------------------------------------------------------------- groups */
@@ -1086,16 +1220,10 @@ done:
 
 /* ------------------------------------------------------------------- API */
 
-BOOL SessionStore_LoadProfiles(SessionSet *set, const ProfileList *profiles)
+/* `everything`: SessionStore_LoadAll. */
+static BOOL LoadSet(SessionSet *set, const ProfileList *profiles, BOOL everything, HANDLE cancel)
 {
-    return SessionStore_LoadProfilesCancel(set, profiles, NULL);
-}
-
-/* FALSE, with nothing kept, when the read was cancelled or memory ran out:
- * a partial snapshot would show sessions as gone. */
-BOOL SessionStore_LoadProfilesCancel(SessionSet *set, const ProfileList *profiles, HANDLE cancel)
-{
-    WCHAR projects[LONG_PATH_CCH], extended[LONG_PATH_CCH];
+    WCHAR projects[LONG_PATH_CCH], extended[LONG_PATH_CCH], accounts[LONG_PATH_CCH];
     Transcripts transcripts;
     BOOL enough;
     int p, r;
@@ -1106,8 +1234,12 @@ BOOL SessionStore_LoadProfilesCancel(SessionSet *set, const ProfileList *profile
     set->noTranscripts = !SessionStore_ProjectsDir(projects, ARRAYSIZE(projects)) ||
                          !Util_ExtendedPath(projects, extended, ARRAYSIZE(extended)) || !Util_DirExists(extended);
     enough = LoadTranscripts(&transcripts, cancel);
-    for (p = 0; enough && p < set->profiles.count && !Cancelled(cancel); p++)
+    for (p = 0; enough && p < set->profiles.count && !Cancelled(cancel); p++) {
         enough = LoadProfileEntries(set, p, &transcripts, cancel) != ENTRIES_NO_MEMORY;
+        if (enough && everything && SessionStore_SessionsDir(&set->profiles.items[p], accounts, ARRAYSIZE(accounts)))
+            enough = LoadOtherAccounts(set, p, accounts, 2, &transcripts, cancel) != ENTRIES_NO_MEMORY;
+    }
+    if (enough && everything) enough = AddUnlisted(set, &transcripts, cancel);
     if (enough) AddOtherTranscriptBytes(set, &transcripts, cancel);
     if (transcripts.items) HeapFree(GetProcessHeap(), 0, transcripts.items);
     if (!enough) Util_Log(L"sessions could not be read whole: not enough memory");
@@ -1119,12 +1251,32 @@ BOOL SessionStore_LoadProfilesCancel(SessionSet *set, const ProfileList *profile
     FreeIndex(set);
     for (r = 0; r < set->rowCount && !Cancelled(cancel); r++) IndexRow(set, r);
     LoadAllPending(set, cancel);
-    if (!Cancelled(cancel)) LoadLive(set, cancel);
+    if (!Cancelled(cancel)) LoadLive(set, everything, cancel);
     if (Cancelled(cancel)) {
         SessionStore_Free(set);
         return FALSE;
     }
     return TRUE;
+}
+
+BOOL SessionStore_LoadProfiles(SessionSet *set, const ProfileList *profiles)
+{
+    return LoadSet(set, profiles, FALSE, NULL);
+}
+
+/* FALSE, with nothing kept, when the read was cancelled or memory ran out:
+ * a partial snapshot would show sessions as gone. */
+BOOL SessionStore_LoadProfilesCancel(SessionSet *set, const ProfileList *profiles, HANDLE cancel)
+{
+    return LoadSet(set, profiles, FALSE, cancel);
+}
+
+/* Every conversation of this PC: the sessions of all the accounts and
+ * organizations of each profile, and those no profile lists, described from
+ * their transcript. FALSE as SessionStore_LoadProfilesCancel. */
+BOOL SessionStore_LoadAll(SessionSet *set, const ProfileList *profiles, HANDLE cancel)
+{
+    return LoadSet(set, profiles, TRUE, cancel);
 }
 
 /* One profile's entries only (no transcripts, groups or live sessions), for
@@ -1151,7 +1303,8 @@ void SessionStore_Free(SessionSet *set)
 }
 
 /* The title a row goes by: a title someone gave it, the latest first, else
- * any title Claude gave it; "" when it has none. */
+ * any title Claude gave it, else its transcript's (SessionStore_LoadAll); ""
+ * when it has none. */
 const WCHAR *SessionStore_RowTitle(const SessionSet *set, const SessionRow *row)
 {
     const SessionEntry *best = NULL;
@@ -1163,5 +1316,5 @@ const WCHAR *SessionStore_RowTitle(const SessionSet *set, const SessionRow *row)
             (entry->userTitle == best->userTitle && entry->lastActivity > best->lastActivity))
             best = entry;
     }
-    return best ? best->title : L"";
+    return best ? best->title : row->title;
 }

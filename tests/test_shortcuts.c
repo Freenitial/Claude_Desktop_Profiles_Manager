@@ -804,6 +804,56 @@ static void CheckFolderReadOnce(void)
     RemoveDirectoryW(dir);
 }
 
+/* The shortcuts Windows made for taskbar buttons, each in a folder of its
+ * own: a profile's follows it, another program's is left. */
+static void CheckButtonLinks(void)
+{
+    WCHAR root[MAX_PATH], ownDir[MAX_PATH], otherDir[MAX_PATH], own[MAX_PATH], renamed[MAX_PATH], other[MAX_PATH], icon[MAX_PATH], manager[MAX_PATH], program[MAX_PATH];
+    Profile before, after;
+    RefreshSearch search;
+    SweepContext swept;
+    LinkReader reader;
+    BOOL ready, readerOpen = FALSE;
+    SetFixtureProfile(&before, L"Work", FIXTURE_FOLDER);
+    SetFixtureProfile(&after, L"Home", FIXTURE_FOLDER);
+    ready = PrivatePath(L"buttons", root, ARRAYSIZE(root)) && PrivatePath(L"buttons\\1f9e7654d6280ae9", ownDir, ARRAYSIZE(ownDir)) &&
+            PrivatePath(L"buttons\\3a8cf82f4bb8c207", otherDir, ARRAYSIZE(otherDir)) &&
+            PrivatePath(L"buttons\\1f9e7654d6280ae9\\Claude (Work).lnk", own, ARRAYSIZE(own)) &&
+            PrivatePath(L"buttons\\1f9e7654d6280ae9\\Claude (Home).lnk", renamed, ARRAYSIZE(renamed)) &&
+            PrivatePath(L"buttons\\3a8cf82f4bb8c207\\Claude (Work).lnk", other, ARRAYSIZE(other)) &&
+            PrivatePath(L"button.ico", icon, ARRAYSIZE(icon)) && PrivatePath(APP_EXE, manager, ARRAYSIZE(manager)) && WritePlainFile(manager) &&
+            PrivatePath(L"other.exe", program, ARRAYSIZE(program)) && WritePlainFile(program) &&
+            CreateDirectoryW(root, NULL) && CreateDirectoryW(ownDir, NULL) && CreateDirectoryW(otherDir, NULL) &&
+            SUCCEEDED(WriteLink(own, manager, L"--launch \"" FIXTURE_FOLDER L"\"", g_exe, L"", g_root, FIXTURE_APP_ID)) &&
+            SUCCEEDED(WriteLink(other, program, L"--launch \"" FIXTURE_FOLDER L"\"", g_exe, L"", g_root, L"Other.Program")) &&
+            (readerOpen = OpenLinkReader(&reader)) != FALSE;
+    Check("the shortcuts Windows makes for buttons are made", ready);
+    if (ready) {
+        search.before = &before;
+        search.after = &after;
+        search.icon = icon;
+        search.changed = FALSE;
+        swept.folder = FIXTURE_FOLDER;
+        swept.visit = RefreshVisitor;
+        swept.context = &search;
+        VisitButtonLinks(&reader, root, NULL, SweptLinkVisitor, &swept);
+        Check("Windows' own shortcut of a profile's button gets the profile's new icon and name",
+              search.changed && !Util_FileExists(own) && HasIcon(renamed, icon));
+        Check("another program's is left", Util_FileExists(other) && HasIcon(other, g_exe));
+        swept.visit = RemoveVisitor;
+        swept.context = L"";
+        VisitButtonLinks(&reader, root, NULL, SweptLinkVisitor, &swept);
+        Check("it goes with the profile, and only it", !Util_FileExists(renamed) && Util_FileExists(other));
+    }
+    if (readerOpen) CloseLinkReader(&reader);
+    DeleteFileW(own);
+    DeleteFileW(renamed);
+    DeleteFileW(other);
+    RemoveDirectoryW(ownDir);
+    RemoveDirectoryW(otherDir);
+    RemoveDirectoryW(root);
+}
+
 /* What counts as the Start menu: below Programs, but not in Startup. */
 static void CheckStartMenuPlaces(void)
 {
@@ -941,6 +991,7 @@ int wmain(void)
         CheckRemovalVisitors();
         CheckDeletedRecords();
         CheckRenamedRecord();
+        CheckButtonLinks();
         CheckStartMenuPlaces();
         RegOverridePredefKey(HKEY_CURRENT_USER, NULL);
     } else {

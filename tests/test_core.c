@@ -426,7 +426,30 @@ static void TestShortcuts(void)
     Check("stock dir is not a prefix match of Claude-Work", !Core_ArgsReferenceDir(L"\"C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work\"", stock));
     Check("dir inside a longer path is not a match", !Core_ArgsReferenceDir(L"\"C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude\\sub\"", stock));
     Check("--user-data-dir=dir unquoted", Core_ArgsReferenceDir(L"--user-data-dir=C:\\Data\\Claude-Work --x", L"C:\\Data\\Claude-Work"));
+    Check("dir with a longer name after a space is not a match",
+          !Core_ArgsReferenceDir(L"--user-data-dir=\"C:\\Data\\Claude-Work 2\"", L"C:\\Data\\Claude-Work") &&
+          !Core_ArgsReferenceDir(L"\"C:\\A b\\claude.exe\" \"--user-data-dir=C:\\Data\\Claude-Work 2\" --y", L"C:\\Data\\Claude-Work") &&
+          Core_ArgsReferenceDir(L"--x \"--user-data-dir=C:\\Data\\Claude-Work 2\" --y", L"C:\\Data\\Claude-Work 2"));
+    Check("dir in a command quoted whole", Core_ArgsReferenceDir(L"/c \"claude.exe --user-data-dir=C:\\Data\\Claude-Work --x\"", L"C:\\Data\\Claude-Work"));
     Check("a folder of three characters or fewer (a root) never matches", !Core_ArgsReferenceDir(L"\"C:\\\"", L"C:\\"));
+
+    /* The command lines of Claude's processes, when it starts and when it starts itself again. */
+    Check("a profile's Claude is told by its command line",
+          Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --user-data-dir=\"C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work\" ", &workProfile) &&
+          Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" \"--user-data-dir=C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work\" --restarted-by-app", &workProfile));
+    Check("...and Main's, which names no folder",
+          Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" ", &stockProfile) && Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --restarted-by-app", &stockProfile));
+    Check("the process that starts it again too",
+          Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --type=relauncher --no-sandbox --- \"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" \"--user-data-dir=C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work\"", &workProfile) &&
+          Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --type=relauncher --no-sandbox --- \"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\"", &stockProfile));
+    Check("another profile's are not taken for it",
+          !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --user-data-dir=\"C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work\"", &stockProfile) &&
+          !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --type=relauncher --no-sandbox --- \"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" \"--user-data-dir=C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work\"", &stockProfile) &&
+          !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --user-data-dir=\"C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work 2\"", &workProfile) && !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" ", &workProfile));
+    Check("nor are the processes a running Claude has for itself",
+          !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --type=crashpad-handler \"--user-data-dir=C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work\"", &workProfile) &&
+          !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --type=renderer", &stockProfile) && !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --type=relauncher", &stockProfile) &&
+          !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --type=relauncherish --- x", &stockProfile) && !Core_CommandOpensProfile(NULL, &stockProfile));
 
     ZeroMemory(&li, sizeof li);
     StringCchCopyW(li.target, ARRAYSIZE(li.target), L"C:\\Users\\x\\AppData\\Local\\Programs\\Claude Desktop Profiles Manager\\ClaudeDesktopProfilesManager.exe");
@@ -632,6 +655,11 @@ static void TestMovedProfilePaths(void)
     Check("moved profile: another profile's is not", !Core_InProfile(&p, L"C:\\R\\Claude-Work\\x") && !Core_InProfile(&p, L"") && !Core_InProfile(&p, NULL));
     Check("\"no folder\" area: of now and of before", Core_InScratchArea(&p, L"C:\\L\\Claude-Data\\claude_x\\scratch-workspaces\\a\\b\\w") &&
           Core_InScratchArea(&p, L"C:\\R\\Claude\\scratch-workspaces\\a\\b\\w"));
+    Check("a \"no folder\" session's own folder: right in an account's area, now or before", Core_IsScratchFolder(&p, L"C:\\R\\Claude\\scratch-workspaces\\a\\b\\w") &&
+          Core_IsScratchFolder(&p, L"C:\\L\\Claude-Data\\claude_x\\scratch-workspaces\\a\\b\\w\\"));
+    Check("...neither the area, nor a folder in it, nor one elsewhere", !Core_IsScratchFolder(&p, L"C:\\R\\Claude\\scratch-workspaces\\a\\b") &&
+          !Core_IsScratchFolder(&p, L"C:\\R\\Claude\\scratch-workspaces\\a\\b\\") && !Core_IsScratchFolder(&p, L"C:\\R\\Claude\\scratch-workspaces\\a\\b\\w\\x") &&
+          !Core_IsScratchFolder(&p, L"D:\\a\\b\\w"));
     Check("\"no folder\" area: not the data folder nor a look-alike", !Core_InScratchArea(&p, L"C:\\R\\Claude") &&
           !Core_InScratchArea(&p, L"C:\\R\\Claude\\scratch-workspaces-old\\w") && !Core_InScratchArea(&p, L"D:\\scratch-workspaces\\w"));
     p.movedFrom[0] = 0;
@@ -712,6 +740,24 @@ static void TestJsonAndVersions(void)
             Check("json string: escaped conversion preserves buffer boundary", !Core_JsonString("\"\\u0078\"", 8, tiny, 1) &&
                   tiny[0] == 0 && tiny[1] == 0x5678);
         }
+        Check("json text: a text too long for the buffer keeps its beginning", Core_JsonText("\"abcdef\"", 8, s, 4) && wcscmp(s, L"abc") == 0);
+        Check("json text: never half a surrogate pair", Core_JsonText("\"ab\xF0\x9F\x98\x80\"", 8, s, 4) && wcscmp(s, L"ab") == 0);
+        Check("json text: malformed refused", !Core_JsonText("\"ab\\x\"", 6, s, 3) && !Core_JsonText("12", 2, s, ARRAYSIZE(s)));
+        {
+            static const char lines[] = "e\":\"cut\"}\n{\"title\":\"one\",\"cwd\":\"C:\\\\A\"}\n{\"text\":\"say \\\"title\\\":\\\"no\\\"\"}\n{\"title\":\"two\"}\n{\"title\":\"thr";
+            const size_t whole = sizeof lines - 1;
+            Check("json find: the first string of a name", Core_JsonFindString(lines, whole, "title", FALSE, s, ARRAYSIZE(s)) && wcscmp(s, L"one") == 0);
+            Check("json find: the last whole one, never one inside another string", Core_JsonFindString(lines, whole, "title", TRUE, s, ARRAYSIZE(s)) && wcscmp(s, L"two") == 0);
+            Check("json find: decoded", Core_JsonFindString(lines, whole, "cwd", TRUE, s, ARRAYSIZE(s)) && wcscmp(s, L"C:\\A") == 0);
+            Check("json find: none", !Core_JsonFindString(lines, whole, "summary", FALSE, s, ARRAYSIZE(s)) && !s[0] && !Core_JsonFindString(lines, whole, "summary", TRUE, s, ARRAYSIZE(s)) &&
+                  !Core_JsonFindString("\"title", 6, "title", TRUE, s, ARRAYSIZE(s)));
+            Check("json find: right at the start and at the end", Core_JsonFindString("\"a\":\"b\"", 7, "a", FALSE, s, ARRAYSIZE(s)) && s[0] == L'b' &&
+                  Core_JsonFindString("\"a\":\"b\"", 7, "a", TRUE, s, ARRAYSIZE(s)) && s[0] == L'b');
+        }
+        Check("iso time", Core_IsoTimeMs(L"1970-01-01T00:00:01.000Z") == 1000 && Core_IsoTimeMs(L"2026-09-28T23:13:00.461Z") == 1790637180000ULL &&
+              Core_IsoTimeMs(L"2026-09-28T23:13:00Z") == 1790637180000ULL);
+        Check("iso time: anything else is none", !Core_IsoTimeMs(L"") && !Core_IsoTimeMs(L"2026-13-28T23:13:00Z") && !Core_IsoTimeMs(L"2026-09-28 23:13:00") &&
+              !Core_IsoTimeMs(L"2026-09-28T23:13:00+02:00") && !Core_IsoTimeMs(L"1969-12-31T23:59:59Z"));
         Check("json number", Core_JsonMember(rec, strlen(rec), "lastActivityAt", &v, &n) && Core_JsonNumber(v, n, &t) && t == 1790639580461ULL);
         Check("json number: not a number", !Core_JsonNumber("12a", 3, &t) && !Core_JsonNumber("", 0, &t));
         Check("json number: no sign or fraction", !Core_JsonNumber("-1", 2, &t) && !Core_JsonNumber("1.5", 3, &t));
@@ -823,6 +869,17 @@ static void TestSessionEdits(void)
     Check("json quote: a lone surrogate becomes U+FFFD", QuotesAs(L"a\xD800", "\"a\xEF\xBF\xBD\""));
     {
         char small[7];
+        {
+            static const char own[] = "{ \"a\" : 1 ,\"b\":{\"x\":2}\n}", other[] = "{\"b\":{\"x\":9},\"c\":[1,2],\"\\u00e9\":\"d\"}";
+            static const char both[] = "{ \"a\" : 1 ,\"b\":{\"x\":2},\"c\":[1,2],\"\\u00e9\":\"d\"\n}";
+            char joined[80];
+            size_t n;
+            Check("json add: only the members it lacks, last, its own untouched",
+                  Core_JsonAddMembers(own, sizeof own - 1, other, sizeof other - 1, joined, sizeof joined, &n) && n == sizeof both - 1 && memcmp(joined, both, n) == 0);
+            Check("json add: to an empty object, from an empty one", Core_JsonAddMembers("{}", 2, "{\"a\":1}", 7, joined, sizeof joined, &n) && n == 7 && memcmp(joined, "{\"a\":1}", 7) == 0 &&
+                  Core_JsonAddMembers("{\"a\":1}", 7, "{ }", 3, joined, sizeof joined, &n) && n == 7);
+            Check("json add: too small a buffer or no object fails", !Core_JsonAddMembers("{}", 2, "{\"a\":1}", 7, joined, 6, &n) && !Core_JsonAddMembers("[]", 2, "{\"a\":1}", 7, joined, sizeof joined, &n));
+        }
         Check("json quote: too small a buffer fails", !Core_JsonQuote(L"abcdef", small, 4));
         Check("json quote: a character of four bytes and the terminator fit exactly", Core_JsonQuote(L"\xD83D\xDE00", small, 7));
         Check("json quote: a character of four bytes needs room for all of them", !Core_JsonQuote(L"\xD83D\xDE00", small, 6));
@@ -961,6 +1018,9 @@ static void TestDrawingMath(void)
     Check("scroll: all of it within 250 ms", frames * 16 <= 250);
     Check("scroll: the whole way exactly", moved == 90);
     Check("scroll: more notches start faster", Core_ScrollStep(270, 16) > Core_ScrollStep(90, 16));
+    Check("breath: full at both ends, dark in the middle", Core_Breath(0, 2800) == 255 && Core_Breath(1400, 2800) == 0 && Core_Breath(2800, 2800) == 255);
+    Check("breath: it goes down, then up, the same way", abs(Core_Breath(700, 2800) - 128) <= 1 && abs(Core_Breath(2100, 2800) - 128) <= 1 && Core_Breath(300, 2800) > Core_Breath(600, 2800));
+    Check("breath: every one is alike", Core_Breath(2800 * 3 + 500, 2800) == Core_Breath(500, 2800));
 
     Check("hash: FNV-1a start", CORE_HASH_START == 0xCBF29CE484222325ULL);
     Check("hash: FNV-1a of \"a\"", Core_HashBytes(CORE_HASH_START, "a", 1) == 0xAF63DC4C8601EC8CULL);

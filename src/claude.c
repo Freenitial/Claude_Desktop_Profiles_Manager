@@ -18,6 +18,8 @@
 #include <appmodel.h>
 #include <shobjidl.h>
 #include <string.h>
+#include <tlhelp32.h>
+#include <winternl.h>
 
 #define LAUNCH_ARGS_CCH (URL_CCH + 2 * MAX_PATH)   /* --user-data-dir="<folder>" -- "<link>" */
 
@@ -137,12 +139,20 @@ static void ConsiderRepository(ClaudePackage *best)
     RegCloseKey(key);
 }
 
+/* The installed Claude. An update leaves no package for a moment: the last one
+ * found stands for it then, in a process that watches updates. */
 BOOL Claude_FindPackage(ClaudePackage *pkg)
 {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static ClaudePackage last;
     size_t i;
     ZeroMemory(pkg, sizeof *pkg);
     for (i = 0; i < ARRAYSIZE(kFamilies); i++) ConsiderFamily(kFamilies[i], pkg);
     if (!pkg->found) ConsiderRepository(pkg);
+    AcquireSRWLockExclusive(&lock);
+    if (pkg->found) last = *pkg;
+    else if (ClaudeUpdate_IsUnderWay()) *pkg = last;
+    ReleaseSRWLockExclusive(&lock);
     return pkg->found;
 }
 
@@ -172,8 +182,8 @@ static BOOL BeingUpdated(const ClaudePackage *pkg, HRESULT failure)
 }
 
 /* Starts the profile's Claude, or reaches its window. During an update of
- * Claude it fails with CLAUDE_BEING_UPDATED: worth another try a moment
- * later. */
+ * Claude it fails with CLAUDE_BEING_UPDATED: worth another try once that
+ * update has ended (ClaudeUpdate_Watch). */
 HRESULT Claude_Launch(const ClaudePackage *pkg, const Profile *profile, const WCHAR *url,
                       DWORD *pid, BOOL *withIdentity)
 {
@@ -219,20 +229,44 @@ HRESULT Claude_Launch(const ClaudePackage *pkg, const Profile *profile, const WC
 
 /* ------------------------------------------------------- running profiles */
 
+#define INSTANCE_WINDOWS 128    /* of the walk kept to step back to: a PC has a few dozen such windows */
+#define INSTANCE_STEPS   4096   /* a walk ends, whatever opens and closes meanwhile */
+
+typedef struct InstanceWalk {
+    HWND seen[INSTANCE_WINDOWS];
+    int  count, steps;
+} InstanceWalk;
+
 /* Chromium's single-instance lock: the running browser process of a profile
  * owns a message-only window of class Chrome_MessageWindow whose title is the
  * user data directory. A second launch finds it the same way. The next such
- * window after `after` (NULL: the first), with its title. */
-static HWND NextInstanceWindow(HWND after, WCHAR *title, int cch)
+ * window of `walk` (zeroed: the first), with its title.
+ * Every Chromium program has some, and FindWindowEx finds nothing after a
+ * window that has closed meanwhile: the walk then goes on from the last one
+ * still there, or a profile that runs would seem closed. */
+static HWND NextInstanceWindow(InstanceWalk *walk, WCHAR *title, int cch)
 {
-    while ((after = FindWindowExW(HWND_MESSAGE, after, L"Chrome_MessageWindow", NULL)) != NULL)
-        if (GetWindowTextW(after, title, cch) > 0) return after;
+    while (walk->steps++ < INSTANCE_STEPS) {
+        HWND after = walk->count ? walk->seen[walk->count - 1] : NULL;
+        HWND window = FindWindowExW(HWND_MESSAGE, after, L"Chrome_MessageWindow", NULL);
+        if (window) {
+            if (walk->count == INSTANCE_WINDOWS)
+                memmove(walk->seen, walk->seen + 1, --walk->count * sizeof walk->seen[0]);
+            walk->seen[walk->count++] = window;
+            if (GetWindowTextW(window, title, cch) > 0) return window;
+        } else if (after && !IsWindow(after)) {
+            walk->count--;
+        } else {
+            return NULL;
+        }
+    }
     return NULL;
 }
 
 void Claude_UpdateRunning(ProfileList *list)
 {
-    HWND window = NULL;
+    InstanceWalk walk = { 0 };
+    HWND window;
     WCHAR title[MAX_PATH];
     int i;
 
@@ -240,7 +274,7 @@ void Claude_UpdateRunning(ProfileList *list)
         list->items[i].running = FALSE;
         list->items[i].pid = 0;
     }
-    while ((window = NextInstanceWindow(window, title, ARRAYSIZE(title))) != NULL) {
+    while ((window = NextInstanceWindow(&walk, title, ARRAYSIZE(title))) != NULL) {
         for (i = 0; i < list->count; i++) {
             if (!list->items[i].running && Core_PathEquals(title, list->items[i].dataDir)) {
                 list->items[i].running = TRUE;
@@ -254,9 +288,10 @@ void Claude_UpdateRunning(ProfileList *list)
 /* The single-instance window of the profile's Claude, NULL when none runs. */
 static HWND InstanceWindowOf(const Profile *profile)
 {
-    HWND window = NULL;
+    InstanceWalk walk = { 0 };
+    HWND window;
     WCHAR title[MAX_PATH];
-    while ((window = NextInstanceWindow(window, title, ARRAYSIZE(title))) != NULL)
+    while ((window = NextInstanceWindow(&walk, title, ARRAYSIZE(title))) != NULL)
         if (Core_PathEquals(title, profile->dataDir)) return window;
     return NULL;
 }
@@ -275,6 +310,57 @@ void Claude_RefreshRunning(Profile *profile)
 BOOL Claude_IsRunning(const Profile *profile)
 {
     return InstanceWindowOf(profile) != NULL;
+}
+
+#define PROCESS_COMMAND_LINE 60             /* ProcessCommandLineInformation, which the SDK does not name */
+#define COMMAND_LINE_BYTES   (64 * 1024)    /* the longest one, 32,767 characters */
+
+/* The command line of `process`: free it with HeapFree. NULL when it cannot be read. */
+static UNICODE_STRING *CommandLineOf(HANDLE process)
+{
+    typedef NTSTATUS (NTAPI *QueryFn)(HANDLE, int, void *, ULONG, ULONG *);
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const QueryFn query = ntdll ? (QueryFn)(void *)GetProcAddress(ntdll, "NtQueryInformationProcess") : NULL;
+    const ULONG bytes = sizeof(UNICODE_STRING) + COMMAND_LINE_BYTES;
+    UNICODE_STRING *line = query ? (UNICODE_STRING *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes + sizeof(WCHAR)) : NULL;
+    if (line && (!NT_SUCCESS(query(process, PROCESS_COMMAND_LINE, line, bytes, NULL)) || !line->Buffer)) {
+        HeapFree(GetProcessHeap(), 0, line);
+        line = NULL;
+    }
+    if (line) line->Buffer[line->Length / sizeof(WCHAR)] = 0;
+    return line;
+}
+
+static BOOL ProcessOpensProfile(DWORD pid, const Profile *profile)
+{
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    UNICODE_STRING *line = NULL;
+    WCHAR exe[MAX_PATH];
+    DWORD cch = ARRAYSIZE(exe);
+    BOOL opens;
+    if (!process) return FALSE;
+    /* Claude Code's exe has the same name, in another folder. */
+    opens = QueryFullProcessImageNameW(process, 0, exe, &cch) && Core_EndsWithI(exe, L"\\app\\Claude.exe") &&
+            (line = CommandLineOf(process)) != NULL && Core_CommandOpensProfile(line->Buffer, profile);
+    if (line) HeapFree(GetProcessHeap(), 0, line);
+    CloseHandle(process);
+    return opens;
+}
+
+/* The profile's Claude, which has just exited, starts again by itself ("Restart
+ * Claude" in its Help menu, some of its settings): it left a process behind
+ * that starts the next one, then ends. One of the two is there all the time. */
+BOOL Claude_StartsAgain(const Profile *profile)
+{
+    PROCESSENTRY32W entry;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    BOOL more, found = FALSE;
+    if (snapshot == INVALID_HANDLE_VALUE) return FALSE;
+    entry.dwSize = sizeof entry;
+    for (more = Process32FirstW(snapshot, &entry); more && !found; more = Process32NextW(snapshot, &entry))
+        found = Core_EqualsI(entry.szExeFile, L"Claude.exe") && ProcessOpensProfile(entry.th32ProcessID, profile);
+    CloseHandle(snapshot);
+    return found;
 }
 
 typedef struct TopmostSearch {

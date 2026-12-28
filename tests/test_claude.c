@@ -12,6 +12,7 @@
 #include <appmodel.h>
 #include <fcntl.h>
 #include <io.h>
+#include <objbase.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -376,6 +377,16 @@ static BOOL FindClaudeCode(const ClaudePackage *pkg, WCHAR *out, size_t cch)
     return found;
 }
 
+/* Windows' own side of claude-update.c: it takes a watch of the updates, and
+ * takes it back. */
+static void CheckUpdateWatch(void)
+{
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    ReportCheck(ClaudeUpdate_Watch() != NULL, L"Windows tells the end of a package's update", L"no watch could be set: see the program's log");
+    ClaudeUpdate_StopWatching();
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
 int wmain(void)
 {
     Fact app[] = {
@@ -473,6 +484,7 @@ int wmain(void)
     Fact exe[] = {
         { "a running Claude owns a Chrome_MessageWindow (running profiles, links)", "Chrome_MessageWindow", NULL, TRUE },
         { "Claude's notification-area icon sits on Electron_NotifyIconHostWindow", "Electron_NotifyIconHostWindow", NULL, TRUE },
+        { "a Claude that restarts leaves a process that starts the next one (--type=relauncher)", "--type=relauncher", NULL, TRUE },
         /* Electron's names for the reasons of a Windows session end, as narrow text. */
         { "Windows closing Claude to update it gives the reason \"close-app\"", "close-app", "logoff" },
     };
@@ -499,6 +511,7 @@ int wmain(void)
     if (ScanFileForFacts(pkg.exe, exe, ARRAYSIZE(exe))) ReportFacts(pkg.exe, exe, ARRAYSIZE(exe));
     else ReportUnreadable(pkg.exe);
     CheckTrayIcons(&pkg);
+    CheckUpdateWatch();
     CheckLockFiles(&pkg);
     CheckRunningSessions();
     if (FindClaudeCode(&pkg, code, ARRAYSIZE(code))) {

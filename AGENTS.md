@@ -24,7 +24,8 @@ Every file and what it holds: [BUILD.md](BUILD.md#project-structure), "Project s
    its package identity (Claude's updater breaks without it) and passes the
    arguments through. `CreateProcess` on the WindowsApps exe is only the
    fallback when activation fails, never during an update of Claude
-   (`CLAUDE_BEING_UPDATED`: try again a moment later).
+   (`CLAUDE_BEING_UPDATED`: try again when Windows tells its end,
+   `claude-update.c`, and not before: a start in between harms the update).
 2. **Create a profile folder before its first launch**, never the stock
    `%APPDATA%\Claude`. With package identity, a missing `--user-data-dir` is
    silently redirected into the package's `LocalCache`.
@@ -42,10 +43,10 @@ Every file and what it holds: [BUILD.md](BUILD.md#project-structure), "Project s
    profile that has it, a sign-in link received by e-mail to one window only
    (any window takes it, and changes account). No marker files, arm windows
    or "sign in" shortcuts.
-6. **Running detection is read-only**: `Chrome_MessageWindow` titles, and
-   change notifications on a profile's folder to see it start. Do not open
-   Chromium's `lockfile` (an exclusive open can make Claude think it is a
-   second instance).
+6. **Running detection is read-only**: `Chrome_MessageWindow` titles, change
+   notifications on a profile's folder to see it start, and the command lines
+   of Claude's processes to see it restart. Do not open Chromium's `lockfile`
+   (an exclusive open can make Claude think it is a second instance).
 7. **Per-user only**: HKCU, `%LOCALAPPDATA%`, no admin rights, no services.
 8. **Never touch the user's running Claude instances** from tooling or tests;
    use throwaway profiles (`%APPDATA%\Claude-<test>`) and remove them after.
@@ -63,24 +64,35 @@ Every file and what it holds: [BUILD.md](BUILD.md#project-structure), "Project s
     code stays in `taskbar-pin.c`.
 11. **The Taskbar Module stays separate.** `taskbar-pin.c` and `taskbar.c`
     are under their own commercial license (see `LICENSE`): they use only the
-    shared helpers of `util.c`, `core.c`, `claude.c`, `profiles.c`,
-    `shortcuts.c`, `icons.c` and `tray.c` (open source), and no session, theme
-    or manager code goes in them.
-12. **Nothing polls.** The watcher and the manager act on events (window
-    shown or created, a folder changed, package list changed, Explorer
-    restart, theme change, focus, selection); a retry, a wait or an animation
-    (a wheel scroll's) after an event is bounded.
-13. **A running profile's session entries are not written.** Claude keeps its
-    sessions in memory and writes them back, so a change to a running
-    profile waits in `pending-sessions-<folder>.txt` (`SessionEdit_Change`)
-    and is made once it closes. A session reaches a profile through
+    shared helpers of `util.c`, `core.c`, `claude.c`, `claude-update.c`,
+    `profiles.c`, `shortcuts.c`, `icons.c` and `tray.c` (open source), and no
+    session, theme or manager code goes in them.
+12. **Nothing polls, and no fixed delay stands for an event.** The watcher
+    and the manager act on events (window shown or created, a folder changed,
+    package updated, Explorer restart, theme change, focus, selection);
+    a retry, a wait or an animation (a wheel scroll's) after an event is
+    bounded. When Windows seems to announce nothing, look further (files,
+    registry, UI Automation, window events, Windows Runtime) on Windows 10
+    and 11.
+13. **A running profile's session entries and settings are not written.**
+    Claude keeps them in memory and writes them back, so a change to a running
+    profile waits, in `pending-sessions-<folder>.txt` (`SessionEdit_Change`)
+    or as `SettingsFrom` (`Settings_Copy`), and is made once it closes. A session reaches a profile through
     `claude://resume`, which makes the entry: never write a new entry.
 14. **Clicks on Claude's notifications go to the window that showed them.**
     `notify.c` names this program's class as the activator of Claude's
     identities (`HKCU\Software\Classes\AppUserModelId`), so that Windows does
     not start Main; it lets that window come forward and opens a profile only
     when none does. Another program's activator is left; uninstalling removes
-    ours.
+    ours. The manager's own notification (`announce.c`) is Windows' own kind,
+    comes once for a version, and opens the manager.
+15. **A conversation is deleted whole or not at all**, by `SessionEdit_Delete`
+    only, to the Recycle Bin, after one question that says how much and what
+    else goes. One that a Claude Code runs is never touched, nor what another
+    session still uses.
+16. **GitHub is asked for the latest release at two moments only**: when the
+    manager opens (at most every 4 hours) and when a profile's Claude has
+    started (at most once a day). Nothing else is sent; the README says so.
 
 ## Conventions
 

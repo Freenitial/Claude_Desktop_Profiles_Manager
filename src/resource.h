@@ -12,6 +12,7 @@
 #define IDD_UNINSTALL     102
 #define IDD_MESSAGE       103
 #define IDD_TITLE         104
+#define IDD_CLEANUP       105
 
 /* main window */
 #define IDC_STATUS        1000
@@ -41,10 +42,15 @@
 #define IDC_S_TREE        1403
 #define IDC_S_DETAILS     1404
 #define IDC_S_PARTS       1405
+#define IDC_S_CLEANUP     1406
 
 /* session title dialog */
 #define IDC_T_LABEL       1500
 #define IDC_T_TITLE       1501
+
+/* clean-up dialog */
+#define IDC_C_LIST        1600
+#define IDC_C_STATUS      1601
 
 /* profile dialog */
 #define IDC_P_NAME        1100
@@ -55,6 +61,7 @@
 #define IDC_P_OPEN        1105
 #define IDC_P_STARTUP     1106
 #define IDC_P_COPY        1107
+#define IDC_P_COPY_FROM   1108
 
 /* uninstall dialog */
 #define IDC_U_KEEP        1200

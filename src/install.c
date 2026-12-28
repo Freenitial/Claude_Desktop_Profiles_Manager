@@ -10,13 +10,12 @@
 #define MANAGER_CLOSE_WAIT_MS 5000   /* an open manager closes its windows, then exits */
 #define INSTALL_ATTEMPTS      40     /* INSTALL_RETRY_MS apart: a scanner or an exiting copy lets go of a file */
 #define INSTALL_RETRY_MS      250
+#define INSTALL_LOCK          L"Local\\ClaudeDesktopProfilesManager.Install"
+#define INSTALL_LOCK_WAIT_MS  30000  /* an install takes less than a second, unless it shows an error */
 #define STAGED_SUFFIX         L".new"
 #define ASIDE_SUFFIX          L".old"
-/* What is removed after this process exits: ping waits about one second per
- * count less one, before the first attempt, then before the second. */
-#define EXIT_WAIT_PINGS       3
-#define SLOW_EXIT_WAIT_PINGS  4
-#define REMOVALS_CCH          (4 * MAX_PATH)
+#define DELETE_ATTEMPTS       10     /* about a second apart: a scanner can hold an exe that has just ended */
+#define REMOVALS_CCH          (3 * MAX_PATH)
 
 BOOL Install_IsInstalledCopy(void)
 {
@@ -46,36 +45,48 @@ static BOOL AppendRemoval(WCHAR *removals, size_t cch, const WCHAR *command, con
     return FALSE;
 }
 
-/* Runs the cmd commands `removals` in a hidden cmd once this process has
- * exited, and once more a little later for a slow exit: a running exe cannot
- * delete its own file or folder. */
-static void RemoveAfterExit(const WCHAR *removals)
+/* Once this process has exited, a hidden cmd deletes `exe`, the file it ran
+ * from, which a running process cannot do, then runs the commands `removals`
+ * ("" for none). It reads a line that never comes, from a pipe that closes
+ * with this process. */
+static void RemoveAfterExit(const WCHAR *exe, const WCHAR *removals)
 {
-    WCHAR systemDir[MAX_PATH], commandLine[3 * MAX_PATH + 2 * REMOVALS_CCH + 128];
+    WCHAR systemDir[MAX_PATH], commandLine[6 * MAX_PATH + REMOVALS_CCH];
+    SECURITY_ATTRIBUTES inherited = { sizeof inherited, NULL, TRUE };
     STARTUPINFOW startup;
     PROCESS_INFORMATION process;
+    HANDLE ended = NULL, alive = NULL;
+    BOOL started;
     UINT length = GetSystemDirectoryW(systemDir, ARRAYSIZE(systemDir));
     /* /d /v:off: no AutoRun command, and a ! in a path stays one whatever the
      * registry turns on. /s /c "...": cmd drops only the outer quotes and
      * keeps the inner ones. */
-    if (length == 0 || length >= ARRAYSIZE(systemDir) ||
+    if (length == 0 || length >= ARRAYSIZE(systemDir) || wcschr(exe, L'%') ||
         FAILED(StringCchPrintfW(commandLine, ARRAYSIZE(commandLine),
-                                L"\"%s\\cmd.exe\" /d /v:off /s /c \"\"%s\\ping.exe\" -n %d 127.0.0.1 >nul & %s & "
-                                L"\"%s\\ping.exe\" -n %d 127.0.0.1 >nul & %s\"",
-                                systemDir, systemDir, EXIT_WAIT_PINGS, removals, systemDir, SLOW_EXIT_WAIT_PINGS, removals))) {
-        Util_Log(L"could not prepare the removal of %s after exit", removals);
+                                L"\"%s\\cmd.exe\" /d /v:off /s /c \"set /p end= & (for /l %%n in (1,1,%d) do @if exist \"%s\" "
+                                L"(del /f /q \"%s\" & if exist \"%s\" \"%s\\ping.exe\" -n 2 127.0.0.1 >nul))%s%s\"",
+                                systemDir, DELETE_ATTEMPTS, exe, exe, exe, systemDir, removals[0] ? L" & " : L"", removals)) ||
+        !CreatePipe(&ended, &alive, &inherited, 0) || !SetHandleInformation(alive, HANDLE_FLAG_INHERIT, 0)) {
+        Util_Log(L"could not prepare the removal of %s after exit", exe);
+        if (ended) CloseHandle(ended);
+        if (alive) CloseHandle(alive);
         return;
     }
     ZeroMemory(&startup, sizeof startup);
     startup.cb = sizeof startup;
-    if (CreateProcessW(NULL, commandLine, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, NULL, systemDir,
-                       &startup, &process) ||
-        CreateProcessW(NULL, commandLine, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, systemDir, &startup, &process)) {
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = ended;
+    started = CreateProcessW(NULL, commandLine, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, NULL, systemDir,
+                             &startup, &process) ||
+              CreateProcessW(NULL, commandLine, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, systemDir, &startup, &process);
+    if (started) {
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
-        return;
+    } else {
+        Util_Log(L"could not start the removal of %s after exit (error %lu)", exe, GetLastError());
+        CloseHandle(alive);
     }
-    Util_Log(L"could not start the removal of %s after exit (error %lu)", removals, GetLastError());
+    CloseHandle(ended);   /* `alive` stays open for as long as this process lives */
 }
 
 /* -------------------------------------------------------------- install */
@@ -199,19 +210,23 @@ static BOOL ReplaceInstalledCopy(const WCHAR *self, const WCHAR *exe, const WCHA
     return TRUE;
 }
 
-/* The profiles running with a watcher, which get one again after a stop
+/* The profiles with a watcher, which get one again after a stop
  * (RestartWatchers). */
 static void FindWatchedProfiles(const ProfileList *list, BOOL *watched)
 {
     int i;
-    for (i = 0; i < list->count; i++) watched[i] = list->items[i].running && Taskbar_IsWatched(&list->items[i]);
+    for (i = 0; i < list->count; i++) watched[i] = Taskbar_IsWatched(&list->items[i]);
 }
 
+/* Each new watcher is there on return, so that the manager opened next finds
+ * it; one that does not come is in the log. */
 static void RestartWatchers(const ProfileList *list, const BOOL *watched)
 {
     int i;
-    for (i = 0; i < list->count; i++)
-        if (watched[i] && Claude_IsRunning(&list->items[i])) Taskbar_Watch(&list->items[i]);
+    for (i = 0; i < list->count; i++) {
+        const Profile *p = &list->items[i];
+        if (watched[i] && Claude_IsRunning(p) && !Taskbar_WatchNow(p)) Util_Log(L"%s has not got its watcher back", p->folder);
+    }
 }
 
 /* An open manager runs the installed exe: it is asked to close, and given
@@ -311,10 +326,8 @@ static BOOL StartInstalledManager(const WCHAR *exe, BOOL update)
  * exited. */
 static void RemoveDownloadAfterExit(const WCHAR *self)
 {
-    WCHAR download[MAX_PATH], removals[REMOVALS_CCH] = L"";
-    if (Update_DownloadPath(download, ARRAYSIZE(download)) && Core_PathEquals(self, download) &&
-        AppendRemoval(removals, ARRAYSIZE(removals), L"del /f /q", self))
-        RemoveAfterExit(removals);
+    WCHAR download[MAX_PATH];
+    if (Update_DownloadPath(download, ARRAYSIZE(download)) && Core_PathEquals(self, download)) RemoveAfterExit(self, L"");
 }
 
 /* An install that failed, once the user has read why: with `openManager`, the
@@ -331,9 +344,24 @@ static BOOL EndFailedInstall(const WCHAR *self, const WCHAR *exe, BOOL openManag
     return FALSE;
 }
 
-BOOL Install_Run(BOOL openManager)
+/* Every profile's shortcuts and pins get its current icon and description,
+ * in one pass; only what differs is written. Most of the time goes to
+ * Explorer taking each changed pin in. */
+static void RefreshLinks(const ClaudePackage *pkg, const ProfileList *list)
+{
+    WCHAR icons[MAX_PROFILES][MAX_PATH];
+    const WCHAR *iconOf[MAX_PROFILES];
+    int i;
+    for (i = 0; i < list->count && i < MAX_PROFILES; i++)
+        iconOf[i] = Icons_Ensure(pkg, &list->items[i], icons[i], ARRAYSIZE(icons[i])) ? icons[i] : NULL;
+    Shortcut_RefreshProfiles(list, iconOf);
+    TaskbarPin_RefreshProfiles(list, iconOf);
+}
+
+static BOOL Install(BOOL openManager)
 {
     WCHAR self[MAX_PATH], exe[MAX_PATH], dir[MAX_PATH];
+    ClaudePackage pkg;
     ProfileList list;
     BOOL watched[MAX_PROFILES] = { 0 };
     BOOL copying, update, registered, managerClosed = FALSE, started;
@@ -386,9 +414,24 @@ BOOL Install_Run(BOOL openManager)
         return EndFailedInstall(self, exe, managerClosed || openManager);
     }
     Util_Log(L"installed version %s at %s", APP_VERSION_WSTR, exe);
+    Announce_Clear();
+    /* What an older version left, or wrote in another way. */
+    if (copying && update && Claude_FindPackage(&pkg)) RefreshLinks(&pkg, &list);
     started = !openManager || StartInstalledManager(exe, update);
     RemoveDownloadAfterExit(self);
     return started;
+}
+
+/* One install at a time: each stops the watchers of the open profiles and
+ * starts them again, and the exe can be started twice in a row. */
+BOOL Install_Run(BOOL openManager)
+{
+    HANDLE lock = Util_Lock(INSTALL_LOCK, INSTALL_LOCK_WAIT_MS);
+    BOOL installed;
+    if (!lock) Util_Log(L"installing beside another install (error %lu)", GetLastError());
+    installed = Install(openManager);
+    Util_Unlock(lock);
+    return installed;
 }
 
 /* What Windows shows of the program and keeps for it, as the install made
@@ -415,21 +458,14 @@ void Install_Repair(void)
 
 /* After a change of the interface language, what Windows shows of the
  * program in it: the claude:// handler's name and description, and the
- * tooltips of the manager's shortcut and of the profiles' shortcuts and pins.
- * Only what differs is written, in one pass for all profiles; most of the
- * time goes to Explorer taking each changed pin in. */
+ * tooltips of the manager's shortcut and of the profiles' shortcuts and pins. */
 void Install_ApplyLanguage(const ClaudePackage *pkg, const ProfileList *list)
 {
-    WCHAR exe[MAX_PATH], dir[MAX_PATH], icons[MAX_PROFILES][MAX_PATH];
-    const WCHAR *iconOf[MAX_PROFILES];
+    WCHAR exe[MAX_PATH], dir[MAX_PATH];
     ULONGLONG start = GetTickCount64();
-    int i;
     if (!Util_InstallExe(exe, ARRAYSIZE(exe)) || !Util_InstallDir(dir, ARRAYSIZE(dir))) return;
     RepairRegistration(exe, dir);
-    for (i = 0; i < list->count && i < MAX_PROFILES; i++)
-        iconOf[i] = Icons_Ensure(pkg, &list->items[i], icons[i], ARRAYSIZE(icons[i])) ? icons[i] : NULL;
-    Shortcut_RefreshProfiles(list, iconOf);
-    TaskbarPin_RefreshProfiles(list, iconOf);
+    RefreshLinks(pkg, list);
     Util_Log(L"shortcuts and pins follow the new language (%llu ms)", GetTickCount64() - start);
 }
 
@@ -455,27 +491,42 @@ static BOOL DeleteTreeNow(const WCHAR *dir, int *error)
     return *error == 0 && !operation.fAnyOperationsAborted;
 }
 
+/* The running installed exe under a name of its own, in the temporary folder,
+ * or next to it when that one is on another drive: what is installed again
+ * meanwhile is another file. */
+static BOOL MoveOutOfTheWay(const WCHAR *exe, WCHAR *aside, size_t cch)
+{
+    WCHAR temp[MAX_PATH];
+    DWORD length = GetTempPathW(ARRAYSIZE(temp), temp);
+    if (length && length < ARRAYSIZE(temp) &&
+        SUCCEEDED(StringCchPrintfW(aside, cch, L"%s" APP_EXE L".%lu" ASIDE_SUFFIX, temp, GetCurrentProcessId())) && MoveFileExW(exe, aside, 0))
+        return TRUE;
+    return SUCCEEDED(StringCchPrintfW(aside, cch, L"%s.%lu" ASIDE_SUFFIX, exe, GetCurrentProcessId())) && MoveFileExW(exe, aside, 0);
+}
+
 /* Right before exiting, once no window of ours is left: what the uninstall
  * could not remove while they showed. The manager's shortcut gives them their
  * taskbar icon (Shortcut_RemoveManagerLink). The state folder goes after the
  * last line logged, which would make it again: only a failure logged after
- * that makes it again, to say what was left. What is still in use (this exe
- * and its folder, an icon Explorer holds, a download that ended meanwhile)
- * goes once this process has exited. */
+ * that makes it again, to say what was left. This exe leaves the install
+ * folder, which goes at once; the file itself, and what is still in use (an
+ * icon Explorer holds, a download that ended meanwhile), go once this process
+ * has exited. */
 void Install_FinishUninstall(void)
 {
-    WCHAR installDir[MAX_PATH], stateDir[MAX_PATH], download[MAX_PATH], removals[REMOVALS_CCH] = L"";
-    BOOL hasState;
+    WCHAR exe[MAX_PATH], aside[MAX_PATH], installDir[MAX_PATH], stateDir[MAX_PATH], download[MAX_PATH], removals[REMOVALS_CCH] = L"";
+    BOOL hasState, moved;
     int error;
     Shortcut_RemoveManagerLink();
     hasState = Util_StateDir(stateDir, ARRAYSIZE(stateDir));
     if (hasState && !DeleteTreeNow(stateDir, &error)) Util_Log(L"could not remove %s (error %d)", stateDir, error);
-    if (!Install_IsInstalledCopy() || !Util_InstallDir(installDir, ARRAYSIZE(installDir)) ||
-        !AppendRemoval(removals, ARRAYSIZE(removals), L"rd /s /q", installDir))
-        return;
-    if (hasState) AppendRemoval(removals, ARRAYSIZE(removals), L"rd /s /q", stateDir);
+    if (!Install_IsInstalledCopy() || !Util_InstallExe(exe, ARRAYSIZE(exe)) || !Util_InstallDir(installDir, ARRAYSIZE(installDir))) return;
+    moved = MoveOutOfTheWay(exe, aside, ARRAYSIZE(aside));
+    if (moved) DeleteTreeNow(installDir, &error);
+    if (Util_DirExists(installDir)) AppendRemoval(removals, ARRAYSIZE(removals), L"rd", installDir);   /* once it is empty */
+    if (hasState && Util_DirExists(stateDir)) AppendRemoval(removals, ARRAYSIZE(removals), L"rd /s /q", stateDir);
     if (Update_DownloadPath(download, ARRAYSIZE(download))) AppendRemoval(removals, ARRAYSIZE(removals), L"del /f /q", download);
-    RemoveAfterExit(removals);
+    RemoveAfterExit(moved ? aside : exe, removals);
 }
 
 /* A running kept profile may have session changes waiting for it to close
@@ -498,7 +549,7 @@ static BOOL ConfirmDiscardingWaitingChanges(HWND owner, const ProfileList *list)
     return TRUE;
 }
 
-/* The files a profile gets before its first start (Profiles_CopySettings). */
+/* The files a profile gets before its first start (Settings_Copy). */
 static const WCHAR *const kCopiedSettings[] = { CLAUDE_DESKTOP_SETTINGS, CLAUDE_APP_SETTINGS };
 
 /* Whether `dir` holds anything but the settings copied to a profile (one that
@@ -576,6 +627,7 @@ BOOL Install_Uninstall(HWND owner, const ProfileList *list, const BOOL *removeDa
         return FALSE;
     }
     Handler_Unregister();
+    Announce_Clear();   /* while the program still has its identity */
     Notify_Unregister();
     TaskbarPin_RemoveOurs();
     Shortcut_RemoveOurs(NULL);
@@ -596,6 +648,8 @@ BOOL Install_Uninstall(HWND owner, const ProfileList *list, const BOOL *removeDa
         Util_Log(L"could not remove the Apps & features entry (error %ld)", status);
     if ((status = Util_RegDeleteTree(HKEY_CURRENT_USER, REG_ROOT)) != ERROR_SUCCESS)
         Util_Log(L"could not remove the settings key %s (error %ld)", REG_ROOT, status);
+    /* After REG_ROOT: no taskbar menu is written again once it is gone (recent.c). */
+    for (i = 0; i < list->count; i++) Recent_Forget(list->items[i].folder);
     /* After REG_ROOT: a download that ends meanwhile sees it gone and deletes
      * itself (update.c). */
     Update_RemoveDownload();

@@ -508,6 +508,22 @@ BOOL Core_ArgsSelectProfile(const WCHAR *args, const WCHAR *folder)
     return FALSE;
 }
 
+/* The argument that holds `at` can have spaces after it: it is quoted, alone
+ * (quotes around a whole command do not keep its arguments together). */
+static BOOL KeepsSpaces(const WCHAR *args, const WCHAR *at)
+{
+    BOOL quoted = FALSE, alone = TRUE;
+    for (; args < at; args++) {
+        if (*args == L'"') {
+            quoted = !quoted;
+            alone = TRUE;
+        } else if (IsSpace(*args)) {
+            alone = FALSE;
+        }
+    }
+    return quoted && alone;
+}
+
 BOOL Core_ArgsReferenceDir(const WCHAR *args, const WCHAR *dir)
 {
     size_t dirLength;
@@ -520,11 +536,21 @@ BOOL Core_ArgsReferenceDir(const WCHAR *args, const WCHAR *dir)
         WCHAR before = p == args ? L' ' : p[-1];
         WCHAR after = p[dirLength];
         BOOL okBefore = before == L'"' || before == L'=' || IsSpace(before);
-        BOOL okAfter = after == 0 || after == L'"' || IsSpace(after) ||
-                       (after == L'\\' && (p[dirLength + 1] == 0 || p[dirLength + 1] == L'"' || IsSpace(p[dirLength + 1])));
-        if (okBefore && okAfter) return TRUE;
+        if (after == L'\\') after = p[dirLength + 1];
+        if (okBefore && (after == 0 || after == L'"' || (IsSpace(after) && !KeepsSpaces(args, p)))) return TRUE;
     }
     return FALSE;
+}
+
+/* `commandLine`, of a process of Claude's exe, is the one of the profile's
+ * Claude, or of the process it leaves behind to start itself again
+ * (--type=relauncher); a running Claude has other ones (--type=renderer...). */
+BOOL Core_CommandOpensProfile(const WCHAR *commandLine, const Profile *profile)
+{
+    static const WCHAR type[] = L"--type=", relauncher[] = L"--type=relauncher ";
+    const WCHAR *found = commandLine ? FindI(commandLine, type) : NULL;
+    if (!commandLine || (found && !EqualsI(found, (int)min(wcslen(found), ARRAYSIZE(relauncher) - 1), relauncher, -1))) return FALSE;
+    return profile->isStock ? !Core_ContainsI(commandLine, L"--user-data-dir") : Core_ArgsReferenceDir(commandLine, profile->dataDir);
 }
 
 /* `text` (a package name, or a shell parsing name holding one) names a
@@ -594,6 +620,19 @@ BOOL Core_InScratchArea(const Profile *p, const WCHAR *path)
     const WCHAR *dataDir = DataDirOf(p, path);
     const WCHAR *inside = dataDir ? path + Core_TrimmedPathLength(dataDir) : L"";
     return *inside && Core_PathUnder(inside + 1, SCRATCH_DIR);
+}
+
+/* `path` is the folder of its own that a session without a project folder
+ * works in: right in one of the areas of the profile's accounts,
+ * scratch-workspaces\<account>\<organization>. */
+BOOL Core_IsScratchFolder(const Profile *p, const WCHAR *path)
+{
+    const WCHAR *at;
+    int depth = 0;
+    if (!Core_InScratchArea(p, path)) return FALSE;
+    for (at = path + Core_TrimmedPathLength(DataDirOf(p, path)) + ARRAYSIZE(SCRATCH_DIR); *at; at++)
+        if (*at == L'\\' && at[1]) depth++;
+    return depth == 3;
 }
 
 /* Stored working directories use the profile's logical path. File access
@@ -706,33 +745,52 @@ static size_t SkipByteOrderMark(const char *json, size_t len)
     return len >= 3 && (unsigned char)json[0] == 0xEF && (unsigned char)json[1] == 0xBB && (unsigned char)json[2] == 0xBF ? 3 : 0;
 }
 
+typedef struct JsonMember {
+    const char *key, *value;   /* as they are written: the key without its quotes, the value with quotes, braces and all */
+    size_t      keyLength, valueLength;
+} JsonMember;
+
+/* The members of the JSON object `json`, one at each call: `*at` is 0 for the
+ * first one, then where the last one ended. FALSE after the last one, or at
+ * something malformed. */
+static BOOL NextMember(const char *json, size_t len, size_t *at, JsonMember *member)
+{
+    size_t i = *at, end;
+    if (!i) i = SkipByteOrderMark(json, len);
+    i = SkipSpace(json, len, i);
+    if (i >= len || json[i] != (*at ? ',' : '{')) return FALSE;
+    i = SkipSpace(json, len, i + 1);
+    if (i >= len || json[i] != '"' || (end = StringEnd(json, len, i)) == 0) return FALSE;
+    member->key = json + i + 1;
+    member->keyLength = end - i - 2;
+    i = SkipSpace(json, len, end);
+    if (i >= len || json[i] != ':') return FALSE;
+    i = SkipSpace(json, len, i + 1);
+    end = ValueEnd(json, len, i);
+    if (!end || end == i) return FALSE;
+    member->value = json + i;
+    member->valueLength = end - i;
+    *at = end;
+    return TRUE;
+}
+
+static BOOL FindMember(const char *json, size_t len, const char *key, size_t keyLength, JsonMember *member)
+{
+    size_t at = 0;
+    while (NextMember(json, len, &at, member))
+        if (member->keyLength == keyLength && memcmp(member->key, key, keyLength) == 0) return TRUE;
+    return FALSE;
+}
+
 /* The raw text of member `key` of the JSON object `json` (not of a nested
  * one), as it is written: quotes, braces and all. */
 BOOL Core_JsonMember(const char *json, size_t len, const char *key, const char **value, size_t *valueLen)
 {
-    size_t i, keyStart, keyEnd, end, keyLen = strlen(key);
-    i = SkipSpace(json, len, SkipByteOrderMark(json, len));
-    if (i >= len || json[i] != '{') return FALSE;
-    i = SkipSpace(json, len, i + 1);
-    while (i < len && json[i] == '"') {
-        keyStart = i + 1;
-        keyEnd = StringEnd(json, len, i);
-        if (!keyEnd) return FALSE;
-        i = SkipSpace(json, len, keyEnd);
-        if (i >= len || json[i] != ':') return FALSE;
-        i = SkipSpace(json, len, i + 1);
-        end = ValueEnd(json, len, i);
-        if (!end || end == i) return FALSE;
-        if (keyEnd - 1 - keyStart == keyLen && memcmp(json + keyStart, key, keyLen) == 0) {
-            *value = json + i;
-            *valueLen = end - i;
-            return TRUE;
-        }
-        i = SkipSpace(json, len, end);
-        if (i >= len || json[i] != ',') return FALSE;
-        i = SkipSpace(json, len, i + 1);
-    }
-    return FALSE;
+    JsonMember member;
+    if (!FindMember(json, len, key, strlen(key), &member)) return FALSE;
+    *value = member.value;
+    *valueLen = member.valueLength;
+    return TRUE;
 }
 
 /* Appends `codePoint` in UTF-8 at out[*length], leaving room for a
@@ -853,6 +911,61 @@ bad:
     return FALSE;
 }
 
+/* A JSON string to show, decoded as Core_JsonString does; one longer than
+ * `out` keeps its beginning. */
+BOOL Core_JsonText(const char *raw, size_t len, WCHAR *out, size_t cch)
+{
+    WCHAR *whole;
+    size_t keep;
+    BOOL decoded;
+    if (Core_JsonString(raw, len, out, cch)) return TRUE;
+    /* It decodes to at most one character per byte. */
+    if (!raw || !out || cch == 0 || (whole = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (len + 1) * sizeof(WCHAR))) == NULL) return FALSE;
+    decoded = Core_JsonString(raw, len, whole, len + 1);
+    if (decoded) {
+        keep = min(wcslen(whole), cch - 1);
+        if (keep > 0 && IS_HIGH_SURROGATE(whole[keep - 1])) keep--;
+        StringCchCopyNW(out, cch, whole, keep);
+    }
+    HeapFree(GetProcessHeap(), 0, whole);
+    return decoded;
+}
+
+/* The first string named `key` in a piece of a file of JSON lines, or with
+ * `last` the last one, at whatever depth: such a file is too long to read
+ * whole, and its first and last lines can be cut. (The same text inside
+ * another string has its quotes escaped, and does not count.) A string longer
+ * than `out` keeps its beginning. */
+BOOL Core_JsonFindString(const char *text, size_t len, const char *key, BOOL last, WCHAR *out, size_t cch)
+{
+    const size_t keyLength = strlen(key), least = keyLength + 5;   /* the key's quotes, the colon, the string's quotes */
+    size_t i, end;
+    if (cch) out[0] = 0;
+    if (len < least) return FALSE;
+    for (i = last ? len - least + 1 : 0; last ? i-- > 0 : i <= len - least; i += last ? 0 : 1) {
+        const size_t value = i + keyLength + 3;
+        if (text[i] != '"' || memcmp(text + i + 1, key, keyLength) != 0 || memcmp(text + i + 1 + keyLength, "\":\"", 3) != 0) continue;
+        end = StringEnd(text, len, value);
+        if (end && Core_JsonText(text + value, end - value, out, cch)) return TRUE;
+    }
+    return FALSE;
+}
+
+/* A time as Claude Code writes it, "2026-12-28T15:41:30.642Z", in ms since
+ * 1970; 0 when `text` is none. */
+ULONGLONG Core_IsoTimeMs(const WCHAR *text)
+{
+    SYSTEMTIME when;
+    ULONGLONG ticks;
+    WCHAR separator = 0;
+    ZeroMemory(&when, sizeof when);
+    if (swscanf_s(text, L"%4hu-%2hu-%2huT%2hu:%2hu:%2hu%c", &when.wYear, &when.wMonth, &when.wDay, &when.wHour, &when.wMinute, &when.wSecond,
+                  &separator, 1) != 7 || (separator != L'.' && separator != L'Z'))
+        return 0;
+    ticks = Core_SystemTimeTicks(&when);
+    return ticks > UNIX_EPOCH_TICKS ? (ticks - UNIX_EPOCH_TICKS) / (TICKS_PER_SECOND / 1000) : 0;
+}
+
 /* A JSON number without fraction or sign (a count, a time in ms). */
 BOOL Core_JsonNumber(const char *raw, size_t len, ULONGLONG *value)
 {
@@ -899,46 +1012,78 @@ SessionEntryKind Core_SessionEntryKind(const char *json, size_t len)
 
 /* ---------------------------------------------------------- session edits */
 
+/* `json`, an object in a buffer of `cap` bytes, with a member it does not
+ * have added last; the rest is kept byte for byte. FALSE when it is no object
+ * or there is no room. */
+static BOOL AddMember(char *json, size_t *len, size_t cap, const JsonMember *member)
+{
+    const size_t start = SkipSpace(json, *len, SkipByteOrderMark(json, *len));
+    size_t last, end, need;
+    char *at;
+    BOOL first;
+    for (last = *len; last > 0 && IsJsonSpace(json[last - 1]); last--) {}
+    if (start >= *len || json[start] != '{' || last <= start + 1 || json[last - 1] != '}') return FALSE;
+    for (end = last - 1; end > start && IsJsonSpace(json[end - 1]); end--) {}   /* after the last value */
+    first = end == start + 1;
+    need = (first ? 0 : 1) + 1 + member->keyLength + 2 + member->valueLength;
+    if (need > cap || *len > cap - need) return FALSE;
+    at = json + end;
+    memmove(at + need, at, *len - end);
+    if (!first) *at++ = ',';
+    *at++ = '"';
+    memcpy(at, member->key, member->keyLength);
+    at += member->keyLength;
+    *at++ = '"';
+    *at++ = ':';
+    memcpy(at, member->value, member->valueLength);
+    *len += need;
+    return TRUE;
+}
+
 /* `json` with its top-level member `key` set to `raw` (a JSON value as
  * text): replaced where it is, else added last in the object, the rest kept
  * byte for byte. FALSE when `json` is not an object or `out` is too small. */
 BOOL Core_JsonSetMember(const char *json, size_t len, const char *key, const char *raw, char *out, size_t cap, size_t *outLen)
 {
-    const char *member;
-    size_t memberLength, written, rawLen = strlen(raw), keyLen = strlen(key), head, tail, last, need, start;
-    BOOL empty;
+    const size_t start = SkipSpace(json, len, SkipByteOrderMark(json, len)), rawLength = strlen(raw);
+    JsonMember member;
+    size_t head, tail;
     *outLen = 0;
-    start = SkipSpace(json, len, SkipByteOrderMark(json, len));
     if (start >= len || json[start] != '{') return FALSE;
-    if (Core_JsonMember(json, len, key, &member, &memberLength)) {
-        head = (size_t)(member - json);
-        tail = len - head - memberLength;
-        if (head + rawLen + tail > cap) return FALSE;
+    if (FindMember(json, len, key, strlen(key), &member)) {
+        head = (size_t)(member.value - json);
+        tail = len - head - member.valueLength;
+        if (head + rawLength + tail > cap) return FALSE;
         memcpy(out, json, head);
-        memcpy(out + head, raw, rawLen);
-        memcpy(out + head + rawLen, member + memberLength, tail);
-        *outLen = head + rawLen + tail;
+        memcpy(out + head, raw, rawLength);
+        memcpy(out + head + rawLength, member.value + member.valueLength, tail);
+        *outLen = head + rawLength + tail;
         return TRUE;
     }
-    /* Not there: added after the last value. */
-    for (last = len; last > 0 && IsJsonSpace(json[last - 1]); last--) {}
-    if (last == 0 || json[last - 1] != '}') return FALSE;
-    for (head = last - 1; head > start && IsJsonSpace(json[head - 1]); head--) {}
-    empty = head == start + 1;
-    need = head + (empty ? 0 : 1) + 1 + keyLen + 2 + rawLen + (len - head);
-    if (need > cap) return FALSE;
-    memcpy(out, json, head);
-    written = head;
-    if (!empty) out[written++] = ',';
-    out[written++] = '"';
-    memcpy(out + written, key, keyLen);
-    written += keyLen;
-    out[written++] = '"';
-    out[written++] = ':';
-    memcpy(out + written, raw, rawLen);
-    written += rawLen;
-    memcpy(out + written, json + head, len - head);
-    *outLen = written + (len - head);
+    if (len > cap) return FALSE;
+    memcpy(out, json, len);
+    member.key = key;
+    member.keyLength = strlen(key);
+    member.value = raw;
+    member.valueLength = rawLength;
+    if (!AddMember(out, &len, cap, &member)) return FALSE;
+    *outLen = len;
+    return TRUE;
+}
+
+/* `json` with the members of the object `from` that it does not have, added
+ * last; its own stay as they are, those of the same name included. FALSE as
+ * Core_JsonSetMember. */
+BOOL Core_JsonAddMembers(const char *json, size_t len, const char *from, size_t fromLen, char *out, size_t cap, size_t *outLen)
+{
+    JsonMember member, own;
+    size_t at = 0;
+    *outLen = 0;
+    if (len > cap) return FALSE;
+    memcpy(out, json, len);
+    while (NextMember(from, fromLen, &at, &member))
+        if (!FindMember(out, len, member.key, member.keyLength, &own) && !AddMember(out, &len, cap, &member)) return FALSE;
+    *outLen = len;
     return TRUE;
 }
 
@@ -1135,6 +1280,14 @@ int Core_ScrollStep(int pending, int elapsedMs)
     px = (int)(part + (part >= 0 ? 0.5 : -0.5));
     if (px == 0) px = pending > 0 ? 1 : -1;
     return px;
+}
+
+/* How bright something that breathes is, from 0 to 255: full at first, dark
+ * half a `periodMs` later, full again at its end. */
+int Core_Breath(ULONGLONG elapsedMs, DWORD periodMs)
+{
+    const double turn = 2.0 * 3.14159265358979 * (double)(elapsedMs % periodMs) / periodMs;
+    return (int)((1.0 + cos(turn)) * 127.5 + 0.5);
 }
 
 /* FNV-1a, 64 bits: `hash` goes on with `size` more bytes (start from CORE_HASH_START). */

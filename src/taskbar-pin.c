@@ -1360,8 +1360,8 @@ static void TellTaskbar(void)
     if (band) PostMessageW(band, WM_PINS_CHANGED, 0, 0);
 }
 
-/* The taskbar takes a .lnk's new content: a fresh ID list, then its icon. */
-void TaskbarPin_TellShortcutChanged(const WCHAR *lnk)
+/* The taskbar takes a pinned .lnk's new content: a fresh ID list, then its icon. */
+static void TellPinChanged(const WCHAR *lnk)
 {
     SHChangeNotify(SHCNE_RENAMEITEM, SHCNF_PATHW | SHCNF_FLUSH, lnk, lnk);
     SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, lnk, NULL);
@@ -1451,7 +1451,7 @@ static BOOL RefreshPin(const WCHAR *pin, const Profile *before, const Profile *a
     }
     hr = Shortcut_Update(path, after, icon);
     if (renamed) SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, path, NULL);
-    else if (hr == S_OK) TaskbarPin_TellShortcutChanged(path);
+    else if (hr == S_OK) TellPinChanged(path);
     if (hr == S_OK) Util_Log(L"updated taskbar pin %s", path);
     else if (FAILED(hr)) Util_Log(L"could not update taskbar pin %s (0x%08lX)", path, (unsigned long)hr);
     return renamed || hr == S_OK;
@@ -1590,7 +1590,7 @@ HRESULT TaskbarPin_Pin(const ClaudePackage *pkg, const Profile *profile)
         TellTaskbar();
         for (i = 0; i < addition->obsoleteShortcutCount; i++) DeletePinShortcut(addition->obsoleteShortcuts[i]);
     }
-    if (addition->replacedPin) TaskbarPin_TellShortcutChanged(lnk);
+    if (addition->replacedPin) TellPinChanged(lnk);
     Util_Log(L"pinned %s to the taskbar (%s)", profile->folder, lnk);
     FreeMemory(addition);
     return S_OK;

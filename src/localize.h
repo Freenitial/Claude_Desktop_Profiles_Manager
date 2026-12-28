@@ -17,6 +17,8 @@ const WCHAR *Localize_FontFaceAt(int language);
 BOOL Localize_IsRTL(void);
 BOOL Localize_IsRTLAt(int language);
 UINT Localize_ReadingFlags(void);
+void Localize_Size(ULONGLONG bytes, WCHAR *out, size_t cch);
+BOOL Localize_When(ULONGLONG ms, WCHAR *date, size_t dateCch, WCHAR *time, size_t timeCch);   /* ms since 1970; FALSE for 0 */
 
 /* Capture resource labels before WM_INITDIALOG fills any user data; forget
  * them at WM_DESTROY, while the labels still exist. */
@@ -25,13 +27,11 @@ void Localize_ForgetWindow(HWND dialog);
 
 /* A sentence that names a profile, the name cut to fit: `format` (one %s)
  * with the first `keep` characters of `name`, an ellipsis after a cut one;
- * a name of LABEL_CCH characters or more is cut below that. The caption
- * variant is for a button or check box, where "&" marks the access key: the
- * name's own ampersands are doubled. Localize_ShorterCut gives the next
- * shorter cut that does not split a character as it shows: a surrogate pair,
- * a letter and its marks, a conjunct, an emoji sequence or a flag. */
+ * a name of LABEL_CCH characters or more is cut below that.
+ * Localize_ShorterCut gives the next shorter cut that does not split a
+ * character as it shows: a surrogate pair, a letter and its marks, a
+ * conjunct, an emoji sequence or a flag. */
 void Localize_FormatCutName(const WCHAR *format, const WCHAR *name, size_t keep, WCHAR *text, size_t cch);
-void Localize_FormatCutCaption(const WCHAR *format, const WCHAR *name, size_t keep, WCHAR *text, size_t cch);
 size_t Localize_ShorterCut(const WCHAR *name, size_t keep);
 
 /* Catalog introspection keeps completeness and format checks independent of UI. */

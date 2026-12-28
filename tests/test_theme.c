@@ -28,6 +28,7 @@
 #include <commctrl.h>
 #include <uxtheme.h>
 #include <vssym32.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -231,8 +232,25 @@ static BOOL TakeFocus(HWND control, const char *what)
 
 /* ------------------------------------------------------------------ rows */
 
+/* How far two colors are apart to the eye, from 1 to 21 (WCAG's contrast ratio). */
+static double Contrast(COLORREF one, COLORREF other)
+{
+    const COLORREF colors[2] = { one, other };
+    double light[2];
+    int i, channel;
+    for (i = 0; i < 2; i++) {
+        static const double kWeights[3] = { 0.2126, 0.7152, 0.0722 };
+        light[i] = 0.05;
+        for (channel = 0; channel < 3; channel++) {
+            const double value = ((colors[i] >> (8 * channel)) & 0xFF) / 255.0;
+            light[i] += kWeights[channel] * (value <= 0.03928 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4));
+        }
+    }
+    return max(light[0], light[1]) / min(light[0], light[1]);
+}
+
 /* Theme_DrawRow against the list view item of Windows' theme, drawn over
- * the same field: fill, frame and corners. */
+ * the same field: fill, frame and corners. Its text reads well on each. */
 static void TestRows(void)
 {
     static const struct { int state; UINT flags; const char *name; } kStates[] = {
@@ -242,9 +260,9 @@ static void TestRows(void)
     static const struct { int x, y; const char *where; } kPoints[] = {
         { 30, 12, "native fill" }, { 59, 23, "rounded corner" }, { 0, 0, "other rounded corner" },
     };
-    const WCHAR *themeClass = Theme_IsDark() ? L"DarkMode_Explorer::ListView" : L"Explorer::ListView";
+    const WCHAR *themeClass = L"Explorer::ListView";   /* translucent: the dark theme's rows over the dark field */
     HTHEME theme;
-    COLORREF field = Theme_Color(THEME_FIELD);
+    COLORREF field = Theme_Color(THEME_FIELD), text;
     RECT row = { 0, 0, 60, 24 };
     char name[160];
     size_t state, point;
@@ -266,7 +284,9 @@ static void TestRows(void)
             continue;
         }
         DrawThemeBackground(theme, native.dc, LVP_LISTITEM, kStates[state].state, &row, NULL);
-        Theme_DrawRow(NULL, ours.dc, &row, kStates[state].flags, field);
+        StringCchPrintfA(name, ARRAYSIZE(name), "the text of %s reads well on it", kStates[state].name);
+        text = Theme_DrawRow(NULL, ours.dc, &row, kStates[state].flags, field);
+        Check(name, Contrast(text, PixelAt(&ours, 30, 12)) >= 4.5);
         for (point = 0; point < ARRAYSIZE(kPoints); point++) {
             StringCchPrintfA(name, ARRAYSIZE(name), "%s is drawn as the list views draw it: %s", kStates[state].name, kPoints[point].where);
             CheckColor(name, point == 0 ? PixelAt(&native, kPoints[point].x, kPoints[point].y) : field,
@@ -583,7 +603,10 @@ static void TestReportGlyphs(void)
                 actual.bottom = max(actual.bottom, y + 1);
             }
         reference = NativeCheckDifference(list, &native);
-        StringCchPrintfA(name, ARRAYSIZE(name), "report glyphs: a check box cleared %s changes the pixels Windows' own drawing changes", kModes[i]);
+        /* Windows' place across; from top to bottom, the middle of the row, level with its text. */
+        ListView_GetItemRect(list, 0, &icon, LVIR_BOUNDS);
+        OffsetRect(&native, 0, icon.top + (icon.bottom - icon.top - (native.bottom - native.top) + 1) / 2 - native.top);
+        StringCchPrintfA(name, ARRAYSIZE(name), "report glyphs: a check box cleared %s changes the pixels Windows' own drawing changes, in the middle of its row", kModes[i]);
         Check(name, changed > 0 && reference && EqualRect(&actual, &native));
         if (changed > 0 && reference && !EqualRect(&actual, &native))
             printf("        check box painted=%ld,%ld..%ld,%ld native=%ld,%ld..%ld,%ld\n", actual.left, actual.top, actual.right, actual.bottom,
@@ -4248,6 +4271,50 @@ static void TestViewFrameAfterTheming(void)
     DestroyWindow(lateView);
 }
 
+/* In light mode a view has the line an edit has around it, whole, beside its
+ * scroll bar too, and the field inside. */
+static void TestLightViewFrame(void)
+{
+    HWND host = ThemedHost(), list, view, edit;
+    Canvas shown = { 0 }, model = { 0 };
+    COLORREF line;
+    int i;
+    if (Theme_IsDark() || HighContrastOn()) {
+        Skip("light view frame: a dark view has none, a contrast theme draws it");
+        return;
+    }
+    list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTBOXW, L"", WS_CHILD | WS_VISIBLE | LBS_NOINTEGRALHEIGHT, 10, 10, 140, 120, host, NULL,
+                           GetModuleHandleW(NULL), NULL);
+    edit = CreateWindowExW(WS_EX_CLIENTEDGE, WC_EDITW, L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 160, 10, 140, 28, host, NULL,
+                           GetModuleHandleW(NULL), NULL);
+    if (!list || !edit) {
+        Check("light view frame: controls created", FALSE);
+        if (list) DestroyWindow(list);
+        if (edit) DestroyWindow(edit);
+        return;
+    }
+    for (i = 0; i < 40; i++) SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)L"Row");
+    view = Theme_SmoothView(list);
+    Theme_Apply(host);
+    ShowWindow(host, SW_SHOWNOACTIVATE);
+    PumpMessages();
+    RedrawWindow(host, NULL, NULL, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    if (CaptureWholeWindow(view, &shown) && CaptureWholeWindow(edit, &model) && HasImage(&shown, "light view frame")) {
+        line = PixelAt(&model, model.width / 2, 0);
+        Check("light view frame: an edit's line stands out on its field", StandsOut(line, Theme_Color(THEME_FIELD)));
+        CheckColor("light view frame: the same line at the top", line, PixelAt(&shown, shown.width / 2, 0));
+        CheckColor("light view frame: the same line on the left", line, PixelAt(&shown, 0, shown.height / 2));
+        CheckColor("light view frame: the same line on the right, beside the scroll bar", line, PixelAt(&shown, shown.width - 1, shown.height / 2));
+        CheckColor("light view frame: the same line at the bottom", line, PixelAt(&shown, shown.width / 2, shown.height - 1));
+        CheckColor("light view frame: the field inside it", Theme_Color(THEME_FIELD), PixelAt(&shown, shown.width / 2, 1));
+    }
+    CanvasClose(&shown);
+    CanvasClose(&model);
+    ShowWindow(host, SW_HIDE);
+    DestroyWindow(view);
+    DestroyWindow(edit);
+}
+
 /* A dark header draws each title aligned as its column is. */
 static void TestDarkHeaderAlignment(void)
 {
@@ -4298,6 +4365,72 @@ static void TestDarkHeaderAlignment(void)
         }
     }
     CanvasClose(&canvas);
+    ShowWindow(host, SW_HIDE);
+    DestroyWindow(list);
+    DeleteObject(font);
+}
+
+/* The header as it shows now. */
+static BOOL HeaderShown(HWND header, Canvas *shown)
+{
+    RECT client;
+    RedrawWindow(header, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+    GetClientRect(header, &client);
+    return CanvasOpen(shown, client.right, client.bottom, RGB(1, 2, 3)) && CopyClient(header, shown) && HasImage(shown, "header sort");
+}
+
+/* Something is drawn in the middle of the top of a header item, where the
+ * arrow goes. */
+static BOOL HasSortArrow(const Canvas *shown, HWND header, int column)
+{
+    RECT item, ink;
+    int middle;
+    Header_GetItemRect(header, column, &item);
+    middle = (item.left + item.right) / 2;
+    return InkBox(shown, middle - 6, item.top, middle + 6, item.top + 4, PixelAt(shown, item.left + 1, item.top + 1), &ink);
+}
+
+/* A table's header shows the column it is sorted by, and only that one, with
+ * the arrow of its order; the title under the mouse lights up. */
+static void TestHeaderSort(void)
+{
+    HWND host = ThemedHost(), list, header;
+    HFONT font;
+    LVCOLUMNW column = { 0 };
+    Canvas shown[2] = { { 0 }, { 0 } }, hot = { 0 };
+    BOOL ready;
+    int i;
+    list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT, 10, 10, 330, 120, host, NULL, GetModuleHandleW(NULL), NULL);
+    if (!list) {
+        Check("header sort: private list created", FALSE);
+        return;
+    }
+    font = DialogFont();
+    SendMessageW(list, WM_SETFONT, (WPARAM)font, FALSE);
+    column.mask = LVCF_WIDTH | LVCF_TEXT;
+    column.cx = 100;
+    column.pszText = (LPWSTR)L"Title";
+    for (i = 0; i < 3; i++) ListView_InsertColumn(list, i, &column);
+    Theme_Apply(host);
+    ShowWindow(host, SW_SHOWNOACTIVATE);
+    header = ListView_GetHeader(list);
+    Theme_ShowSort(list, 0, FALSE);
+    for (ready = TRUE, i = 0; ready && i < 2; i++) {
+        Theme_ShowSort(list, 1, i);
+        if ((ready = HeaderShown(header, &shown[i])) != FALSE)
+            Check(i ? "header sort: descending, the arrow is on its column alone" : "header sort: ascending, the arrow is on its column alone",
+                  !HasSortArrow(&shown[i], header, 0) && HasSortArrow(&shown[i], header, 1) && !HasSortArrow(&shown[i], header, 2));
+    }
+    if (ready) Check("header sort: each order has its arrow", !SameCanvas(&shown[0], &shown[1]));
+    SendMessageW(header, WM_MOUSEMOVE, 0, MAKELPARAM(150, 8));
+    BufferedPaintStopAllAnimations(header);
+    if (ready && HeaderShown(header, &hot))
+        Check("header sort: the title under the mouse lights up alone", PixelAt(&hot, 105, hot.height - 3) != PixelAt(&shown[1], 105, hot.height - 3) &&
+              PixelAt(&hot, 5, hot.height - 3) == PixelAt(&shown[1], 5, hot.height - 3));
+    SendMessageW(header, WM_MOUSELEAVE, 0, 0);
+    CanvasClose(&hot);
+    CanvasClose(&shown[0]);
+    CanvasClose(&shown[1]);
     ShowWindow(host, SW_HIDE);
     DestroyWindow(list);
     DeleteObject(font);
@@ -4579,6 +4712,132 @@ static void TestPushButtons(void)
     CanvasClose(&rest[1]);
     ShowWindow(host, SW_HIDE);
     for (kind = 0; kind < 2; kind++) DestroyWindow(buttons[kind]);
+    DeleteObject(font);
+}
+
+/* The button with news as it shows now. */
+static BOOL AccentShown(HWND button, Canvas *shown)
+{
+    RECT client;
+    BufferedPaintStopAllAnimations(button);
+    RedrawWindow(button, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+    GetClientRect(button, &client);
+    return CanvasOpen(shown, client.right, client.bottom, RGB(1, 2, 3)) && CopyClient(button, shown) && HasImage(shown, "button with news");
+}
+
+/* The color of a button's frame: the first line of it down the middle, clear of its corners. */
+static COLORREF FrameColor(const Canvas *shown)
+{
+    const COLORREF around = PixelAt(shown, 0, 0);
+    int y;
+    for (y = 0; y < shown->height / 4 && PixelAt(shown, shown->width / 2, y) == around; y++) {}
+    return PixelAt(shown, shown->width / 2, y);
+}
+
+/* A push button with news is the one beside it with an orange frame: lit at
+ * rest, dimmer half way through a breath; tinted under the mouse, orange when
+ * pressed, like the others when disabled. It breathes when it shows and when
+ * its window comes back, a few times, then keeps no timer. */
+static COLORREF Tinted(COLORREF from, COLORREF to, int part)
+{
+    return RGB((GetRValue(from) * (255 - part) + GetRValue(to) * part + 127) / 255, (GetGValue(from) * (255 - part) + GetGValue(to) * part + 127) / 255,
+               (GetBValue(from) * (255 - part) + GetBValue(to) * part + 127) / 255);
+}
+
+/* Turned off then on, it stays lit. */
+static void MakeStill(HWND button)
+{
+    EnableWindow(button, FALSE);
+    EnableWindow(button, TRUE);
+}
+
+static void SetBreathing(HWND button, DWORD sinceMs)
+{
+    SetPropW(button, THEME_ACCENT_PROP, (HANDLE)(ULONG_PTR)(GetTickCount64() - sinceMs));
+}
+
+static BOOL StopsATimer(HWND button)
+{
+    return KillTimer(button, THEME_ACCENT_TIMER);
+}
+
+static void TestAccentButton(void)
+{
+    HWND host = ThemedHost(), button, plain;
+    HFONT font;
+    Canvas shown = { 0 }, other = { 0 };
+    BOOL animations = TRUE;
+    COLORREF rest;
+    HIGHCONTRASTW contrast = { sizeof contrast };
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) && (contrast.dwFlags & HCF_HIGHCONTRASTON)) {
+        printf("  skip  button with news: a contrast theme draws it as any other\n");
+        return;
+    }
+    font = DialogFont();
+    button = CreateWindowExW(0, WC_BUTTONW, L"Update", WS_CHILD | BS_PUSHBUTTON, 10, 10, 100, 28, host, NULL, GetModuleHandleW(NULL), NULL);
+    plain = CreateWindowExW(0, WC_BUTTONW, L"Update", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 130, 10, 100, 28, host, NULL, GetModuleHandleW(NULL), NULL);
+    if (!button || !plain) {
+        Check("button with news: created", FALSE);
+        if (button) DestroyWindow(button);
+        if (plain) DestroyWindow(plain);
+        DeleteObject(font);
+        return;
+    }
+    SendMessageW(button, WM_SETFONT, (WPARAM)font, FALSE);
+    SendMessageW(plain, WM_SETFONT, (WPARAM)font, FALSE);
+    Theme_Apply(host);
+    Theme_SetAccent(button);
+    Check("button with news: still until it shows", !StopsATimer(button));
+    ShowWindow(host, SW_SHOWNOACTIVATE);
+    ShowWindow(button, SW_SHOW);
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+    Check("button with news: it breathes when it shows, unless Windows' animations are off", StopsATimer(button) == animations);
+    MakeStill(button);
+    if (AccentShown(button, &shown) && AccentShown(plain, &other)) {
+        rest = PixelAt(&other, 8, other.height / 2);
+        CheckColor("button with news: its frame is Claude's orange", THEME_ACCENT_ORANGE, FrameColor(&shown));
+        CheckColor("button with news: its fill is any other button's", rest, PixelAt(&shown, 8, shown.height / 2));
+        CheckColor("button with news: its corners are any other button's", PixelAt(&other, 0, 0), PixelAt(&shown, 0, 0));
+        CanvasClose(&shown);
+        SetBreathing(button, THEME_ACCENT_BREATH_MS / 2);
+        if (AccentShown(button, &shown))
+            Check("button with news: its frame dims half way through a breath, still orange", FrameColor(&shown) != THEME_ACCENT_ORANGE &&
+                  GetRValue(FrameColor(&shown)) > GetBValue(FrameColor(&shown)));
+        MakeStill(button);
+        CanvasClose(&shown);
+        SendMessageW(button, WM_MOUSEMOVE, 0, MAKELPARAM(5, 5));
+        if (AccentShown(button, &shown)) CheckColor("button with news: tinted under the mouse", Tinted(rest, THEME_ACCENT_ORANGE, THEME_ACCENT_HOT_FILL), PixelAt(&shown, 8, shown.height / 2));
+        SendMessageW(button, WM_MOUSELEAVE, 0, 0);
+        CanvasClose(&shown);
+        SendMessageW(button, BM_SETSTATE, TRUE, 0);
+        if (AccentShown(button, &shown)) CheckColor("button with news: orange when pressed", THEME_ACCENT_ORANGE, PixelAt(&shown, 8, shown.height / 2));
+        SendMessageW(button, BM_SETSTATE, FALSE, 0);
+        CanvasClose(&shown);
+        CanvasClose(&other);
+        EnableWindow(button, FALSE);
+        EnableWindow(plain, FALSE);
+        if (AccentShown(button, &shown) && AccentShown(plain, &other)) Check("button with news: turned off, it is any other button", SameCanvas(&shown, &other));
+        EnableWindow(button, TRUE);
+    }
+    if (animations) {
+        SendMessageW(host, WM_ACTIVATE, WA_ACTIVE, 0);
+        Check("button with news: it breathes again when its window comes back", StopsATimer(button));
+        SetBreathing(button, THEME_ACCENT_BREATHS * THEME_ACCENT_BREATH_MS);
+        SetTimer(button, THEME_ACCENT_TIMER, 60000, NULL);
+        SendMessageW(button, WM_TIMER, THEME_ACCENT_TIMER, 0);
+        Check("button with news: after its last breath, no timer is left and it stays lit", !StopsATimer(button) &&
+              GetPropW(button, THEME_ACCENT_PROP) == (HANDLE)(ULONG_PTR)THEME_ACCENT_STILL);
+        SendMessageW(host, WM_ACTIVATE, WA_ACTIVE, 0);
+        ShowWindow(button, SW_HIDE);
+        Check("button with news: hidden, it stops", !StopsATimer(button));
+        SendMessageW(host, WM_ACTIVATE, WA_ACTIVE, 0);
+        Check("button with news: hidden, it does not start", !StopsATimer(button));
+    }
+    CanvasClose(&shown);
+    CanvasClose(&other);
+    ShowWindow(host, SW_HIDE);
+    DestroyWindow(button);
+    DestroyWindow(plain);
     DeleteObject(font);
 }
 
@@ -4916,6 +5175,7 @@ int wmain(void)
     TestEditReentrantPause();
     TestEditPrinting();
     TestPushButtons();
+    TestAccentButton();
     TestDropDownButton();
     TestDropDownWidth();
     TestDropDownList();
@@ -4939,7 +5199,9 @@ int wmain(void)
     TestViewKeepsTopRow();
     TestFitLastColumn();
     TestViewFrameAfterTheming();
+    TestLightViewFrame();
     TestDarkHeaderAlignment();
+    TestHeaderSort();
     TestTipsUnderWheel();
     TestScrollTarget();
     TestTreeGlyph();

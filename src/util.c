@@ -3,7 +3,11 @@
 #include <knownfolders.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <roapi.h>
+#include <winstring.h>
 #include <stdarg.h>
+
+#define WRITE_CHUNK_MAX 0x40000000u   /* bytes given to one WriteFile */
 
 HINSTANCE g_hInst;
 
@@ -292,6 +296,15 @@ void Util_Log(const WCHAR *fmt, ...)
     SetLastError(saved);
 }
 
+/* Interface `iid` of the Windows Runtime class `name` itself. */
+HRESULT Util_RuntimeClass(const WCHAR *name, REFIID iid, void **out)
+{
+    HSTRING_HEADER header;
+    HSTRING text;
+    HRESULT hr = WindowsCreateStringReference(name, (UINT32)wcslen(name), &header, &text);
+    return SUCCEEDED(hr) ? RoGetActivationFactory(text, iid, out) : hr;
+}
+
 /* Starts `exe args` detached from this process; `pid` (when not NULL) gets
  * its id. On failure the last error says why. */
 BOOL Util_Spawn(const WCHAR *exe, const WCHAR *args, DWORD *pid)
@@ -351,11 +364,13 @@ HANDLE Util_FindFiles(const WCHAR *dir, const WCHAR *pattern, WIN32_FIND_DATAW *
                             NULL, FIND_FIRST_EX_LARGE_FETCH);
 }
 
+typedef enum FilePart { PART_WHOLE, PART_START, PART_END } FilePart;
+
 /* A file's content, zero-terminated (free it with HeapFree): all of it when
- * it holds at most `maxBytes`, or with `tail` its last `maxBytes` (the end of
- * a log). NULL when it is missing, empty, too big or cannot be read whole.
- * Other processes may keep writing it. Any path length. */
-char *Util_ReadFile(const WCHAR *path, DWORD maxBytes, BOOL tail, DWORD *len)
+ * it holds at most `maxBytes`, or its first or last `maxBytes`. NULL when it
+ * is missing, empty, too big or cannot be read whole. Other processes may
+ * keep writing it. Any path length. */
+static char *ReadPart(const WCHAR *path, DWORD maxBytes, FilePart part, DWORD *len)
 {
     WCHAR extended[LONG_PATH_CCH];
     HANDLE file;
@@ -367,9 +382,9 @@ char *Util_ReadFile(const WCHAR *path, DWORD maxBytes, BOOL tail, DWORD *len)
     file = CreateFileW(extended, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return NULL;
-    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && (tail || size.QuadPart <= (LONGLONG)maxBytes)) {
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && (part != PART_WHOLE || size.QuadPart <= (LONGLONG)maxBytes)) {
         want = size.QuadPart > (LONGLONG)maxBytes ? maxBytes : (DWORD)size.QuadPart;
-        from.QuadPart = size.QuadPart - want;
+        from.QuadPart = part == PART_END ? size.QuadPart - want : 0;
         if ((buffer = (char *)HeapAlloc(GetProcessHeap(), 0, (size_t)want + 1)) != NULL && SetFilePointerEx(file, from, NULL, FILE_BEGIN)) {
             char extra;
             BOOL grew;
@@ -378,12 +393,12 @@ char *Util_ReadFile(const WCHAR *path, DWORD maxBytes, BOOL tail, DWORD *len)
             *len = got;
             /* A file read whole must end there: one that grew meanwhile was
              * read only in part. */
-            grew = !tail && got == want && ReadFile(file, &extra, 1, &n, NULL) && n > 0;
+            grew = part == PART_WHOLE && got == want && ReadFile(file, &extra, 1, &n, NULL) && n > 0;
             if (grew) *len = 0;
         }
         /* A log that shrank meanwhile still has its end; anything else read
          * short would be taken for the whole file. */
-        if (buffer && (!*len || (!tail && got < want))) {
+        if (buffer && (!*len || (part == PART_WHOLE && got < want))) {
             HeapFree(GetProcessHeap(), 0, buffer);
             buffer = NULL;
             *len = 0;
@@ -391,6 +406,95 @@ char *Util_ReadFile(const WCHAR *path, DWORD maxBytes, BOOL tail, DWORD *len)
     }
     CloseHandle(file);
     return buffer;
+}
+
+/* A file of at most `maxBytes`, or with `tail` its last `maxBytes` (the end of a log): see ReadPart. */
+char *Util_ReadFile(const WCHAR *path, DWORD maxBytes, BOOL tail, DWORD *len)
+{
+    return ReadPart(path, maxBytes, tail ? PART_END : PART_WHOLE, len);
+}
+
+/* A file's first `maxBytes`. */
+char *Util_ReadStart(const WCHAR *path, DWORD maxBytes, DWORD *len)
+{
+    return ReadPart(path, maxBytes, PART_START, len);
+}
+
+BOOL Util_WriteWhole(HANDLE file, const char *data, size_t length)
+{
+    while (length > 0) {
+        DWORD written = 0, chunk = length > WRITE_CHUNK_MAX ? WRITE_CHUNK_MAX : (DWORD)length;
+        if (!WriteFile(file, data, chunk, &written, NULL) || written == 0) return FALSE;
+        data += written;
+        length -= written;
+    }
+    return TRUE;
+}
+
+/* `path` replaced by `data` in one step: written next to it, flushed, then
+ * put in its place. With `closed`, only while that profile's Claude is
+ * closed; with `there`, only when the file is there (ReplaceFileW fails on a
+ * missing one). A failure is logged. Any path length. */
+BOOL Util_SaveFile(const WCHAR *path, const char *data, size_t length, const Profile *closed, BOOL there)
+{
+    WCHAR target[LONG_PATH_CCH], temporary[LONG_PATH_CCH];
+    HANDLE file;
+    DWORD error = ERROR_SUCCESS;
+    BOOL ok;
+    if (closed && Claude_IsRunning(closed)) return FALSE;
+    if (!Util_ExtendedPath(path, target, ARRAYSIZE(target)) ||
+        FAILED(StringCchPrintfW(temporary, ARRAYSIZE(temporary), L"%s" TEMPORARY_SUFFIX, target))) {
+        Util_Log(L"could not write %s: its path is too long", path);
+        return FALSE;
+    }
+    file = CreateFileW(temporary, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        Util_Log(L"could not write %s (error %lu)", path, GetLastError());
+        return FALSE;
+    }
+    ok = Util_WriteWhole(file, data, length) && FlushFileBuffers(file);
+    if (!ok) error = GetLastError();
+    CloseHandle(file);
+    if (ok && closed && Claude_IsRunning(closed)) {
+        DeleteFileW(temporary);
+        Util_Log(L"%s left as it was: its profile started", path);
+        return FALSE;
+    }
+    if (ok) {
+        ok = there ? ReplaceFileW(target, temporary, NULL, REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)
+                   : MoveFileExW(temporary, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!ok) error = GetLastError();
+        /* ReplaceFileW took the file away but could not put the new one in its place. */
+        if (!ok && error == ERROR_UNABLE_TO_MOVE_REPLACEMENT && MoveFileExW(temporary, target, MOVEFILE_WRITE_THROUGH)) ok = TRUE;
+    }
+    if (!ok) {
+        DeleteFileW(temporary);
+        Util_Log(L"could not write %s (error %lu)", path, error);
+    }
+    return ok;
+}
+
+/* A named lock shared by the program's processes, waited for `milliseconds`
+ * at most: what an owner that ended left is whole (files and values are
+ * replaced in one step). NULL, with the last error, when it cannot be had. */
+HANDLE Util_Lock(const WCHAR *name, DWORD milliseconds)
+{
+    HANDLE mutex = CreateMutexW(NULL, FALSE, name);
+    DWORD wait, error;
+    if (!mutex) return NULL;
+    wait = WaitForSingleObject(mutex, milliseconds);
+    if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) return mutex;
+    error = wait == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT;
+    CloseHandle(mutex);
+    SetLastError(error);
+    return NULL;
+}
+
+void Util_Unlock(HANDLE lock)
+{
+    if (!lock) return;
+    ReleaseMutex(lock);
+    CloseHandle(lock);
 }
 
 /* A junction or directory symlink (other reparse points, cloud placeholders
@@ -505,6 +609,20 @@ done:
     if (from) HeapFree(GetProcessHeap(), 0, from);
     if (isLink) HeapFree(GetProcessHeap(), 0, isLink);
     return result;
+}
+
+/* A time in ms since 1970, as Claude counts it. */
+ULONGLONG Util_FileTimeMs(const FILETIME *time)
+{
+    ULONGLONG ticks = ((ULONGLONG)time->dwHighDateTime << 32) | time->dwLowDateTime;
+    return ticks > UNIX_EPOCH_TICKS ? (ticks - UNIX_EPOCH_TICKS) / (TICKS_PER_SECOND / 1000) : 0;
+}
+
+ULONGLONG Util_UnixTimeMs(void)
+{
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    return Util_FileTimeMs(&now);
 }
 
 BOOL Util_OpenUrl(const WCHAR *url)

@@ -52,7 +52,7 @@
 #define STRONG_PROP       L"ClaudeDesktopProfilesManager.Strong"          /* the semibold font a control shows its text in */
 #define TIP_PROP          L"ClaudeDesktopProfilesManager.CellTip"
 #define TABLE_STATE_PROP  L"ClaudeDesktopProfilesManager.TableState"
-#define HOT_PROP          L"ClaudeDesktopProfilesManager.Hot"             /* an edit or drop-down list under the mouse */
+#define HOT_PROP          L"ClaudeDesktopProfilesManager.Hot"             /* an edit or drop-down list under the mouse; a header's title there, from 1 */
 #define CHOICE_PROP       L"ClaudeDesktopProfilesManager.Choice"          /* CHOICE_QUEUED or CHOICE_TRACKING */
 #define BORDER_PROP       L"ClaudeDesktopProfilesManager.Border"          /* the frame and scroll bar a control was made with */
 #define EDIT_PAUSED_PROP  L"ClaudeDesktopProfilesManager.EditPaused"
@@ -70,6 +70,7 @@
 #define SCROLL_SUBCLASS  4
 #define VIEW_SUBCLASS    5
 #define TIP_SUBCLASS     6
+#define ACCENT_SUBCLASS  7
 
 #define WM_THEME_CHOICE        (WM_APP + 0x52)
 #define WM_THEME_DIALOG_LAYOUT (WM_APP + 0x53)
@@ -127,11 +128,11 @@ typedef struct Palette {
 } Palette;
 
 /* Dark: the colors of Explorer's dark theme. The three blues are those of a
- * list view row there (DarkMode_Explorer::ListView) over the field: selected,
- * its frame, under the mouse. They are read from Windows' theme at start
- * (ReadRowColors), so the rows drawn here match the list views on every
- * Windows version; these are Windows 11's, kept when the theme cannot be
- * read. tests/test_theme.c compares the rows with Windows'. */
+ * list view row there over the field: selected, its frame, under the mouse.
+ * They and the header's are read from Windows' theme at start
+ * (ReadRowColors, ReadHeaderColor), so what is drawn here matches the list
+ * views on every Windows version; these are Windows 11's, kept when the
+ * theme cannot be read. tests/test_theme.c compares the rows with Windows'. */
 static const Palette kDark = {
     { RGB(0xF2, 0xF2, 0xF2),    /* text */
       RGB(0x9A, 0x9A, 0x9A),    /* muted */
@@ -144,8 +145,8 @@ static const Palette kDark = {
     RGB(0x33, 0x33, 0x33), RGB(0x40, 0x40, 0x40), RGB(0x19, 0x19, 0x19), RGB(0x63, 0x63, 0x63)
 };
 
-/* Light: the same from Explorer's light list view (Explorer::ListView); the
- * lines between columns are its header's (ItemsView::Header). */
+/* Light: the same over the light field; the lines between columns are its
+ * header's (ItemsView::Header). */
 #define LIGHT_MUTED           RGB(0x6E, 0x6E, 0x6E)
 #define LIGHT_DIVIDER         RGB(0xE5, 0xE5, 0xE5)
 #define LIGHT_MAIN_BLUE       RGB(0xCC, 0xE8, 0xFF)
@@ -191,11 +192,13 @@ static COLORREF SamplePixel(const DWORD *pixels, int width, int x, int y)
     return PixelColor(pixels[y * width + x]);
 }
 
-/* The row colors as this Windows draws a list view row over the field:
- * selected (fill, frame) and under the mouse (fill). The theme's row images
- * are translucent, so they are drawn over the field and read back. Keeps the
- * measured values when the theme is not there. */
-static void ReadRowColors(Palette *palette, const WCHAR *themeClass)
+/* What Windows' theme draws of `part` over a color, read back: the middle and
+ * the top edge of each of its `states`. FALSE when it is not there. */
+typedef struct ThemeSample {
+    COLORREF middle, top;
+} ThemeSample;
+
+static BOOL SampleTheme(const WCHAR *themeClass, int part, const int *states, int count, COLORREF over, ThemeSample *samples)
 {
     enum { SampleWidth = 24, SampleHeight = 12 };
     BITMAPINFO bitmapInfo;
@@ -205,7 +208,7 @@ static void ReadRowColors(Palette *palette, const WCHAR *themeClass)
     HGDIOBJ old;
     void *bits = NULL;
     RECT rc = { 0, 0, SampleWidth, SampleHeight };
-    int pass;
+    int read = 0;
     if (theme && dc) {
         ZeroMemory(&bitmapInfo, sizeof bitmapInfo);
         bitmapInfo.bmiHeader.biSize = sizeof bitmapInfo.bmiHeader;
@@ -218,23 +221,44 @@ static void ReadRowColors(Palette *palette, const WCHAR *themeClass)
     if (bitmap) {
         const DWORD *pixels = (const DWORD *)bits;
         old = SelectObject(dc, bitmap);
-        for (pass = 0; pass < 2; pass++) {
-            int state = pass == 0 ? LISS_SELECTED : LISS_HOT;
-            FillSolid(dc, &rc, palette->color[THEME_FIELD]);
-            if (FAILED(DrawThemeBackground(theme, dc, LVP_LISTITEM, state, &rc, NULL))) break;
+        for (; read < count; read++) {
+            FillSolid(dc, &rc, over);
+            if (FAILED(DrawThemeBackground(theme, dc, part, states[read], &rc, NULL))) break;
             GdiFlush();
-            if (pass == 0) {
-                palette->color[THEME_MAIN_BLUE] = SamplePixel(pixels, SampleWidth, SampleWidth / 2, SampleHeight / 2);
-                palette->color[THEME_BRIGHT_BLUE] = SamplePixel(pixels, SampleWidth, SampleWidth / 2, 0);
-            } else {
-                palette->color[THEME_PALE_BLUE] = SamplePixel(pixels, SampleWidth, SampleWidth / 2, SampleHeight / 2);
-            }
+            samples[read].middle = SamplePixel(pixels, SampleWidth, SampleWidth / 2, SampleHeight / 2);
+            samples[read].top = SamplePixel(pixels, SampleWidth, SampleWidth / 2, 0);
         }
         SelectObject(dc, old);
         DeleteObject(bitmap);
     }
     if (dc) DeleteDC(dc);
     if (theme) CloseThemeData(theme);
+    return read == count;
+}
+
+/* The three blues as this Windows draws a row of Explorer's list view over
+ * the field. Its row images are translucent: over the dark field they give
+ * the dark theme's rows, which Windows 10 has no class for. */
+static void ReadRowColors(Palette *palette)
+{
+    static const int kStates[] = { LISS_SELECTED, LISS_HOT, LISS_HOTSELECTED };
+    ThemeSample rows[ARRAYSIZE(kStates)];
+    if (!SampleTheme(L"Explorer::ListView", LVP_LISTITEM, kStates, ARRAYSIZE(kStates), palette->color[THEME_FIELD], rows)) return;
+    palette->color[THEME_MAIN_BLUE] = rows[0].middle;
+    palette->color[THEME_PALE_BLUE] = rows[1].middle;
+    /* Windows 10 frames a selected row under the mouse only. */
+    palette->color[THEME_BRIGHT_BLUE] = rows[0].top != rows[0].middle ? rows[0].top : rows[2].top;
+}
+
+/* A dark list header's own color: the header draws the part past its last
+ * column itself. A theme without a dark one answers with a light one. */
+static void ReadHeaderColor(Palette *palette)
+{
+    static const int kStates[] = { HIS_NORMAL };
+    ThemeSample header;
+    if (SampleTheme(L"DarkMode_ItemsView::Header", HP_HEADERITEM, kStates, ARRAYSIZE(kStates), palette->color[THEME_FACE], &header) &&
+        GetGValue(header.middle) < 0x80)
+        palette->header = header.middle;
 }
 
 /* Every open dialog follows the same broadcast: the brushes are made again
@@ -245,7 +269,8 @@ static void UpdatePalette(void)
     int i;
     if (g_dark) {
         g_palette = kDark;
-        ReadRowColors(&g_palette, L"DarkMode_Explorer::ListView");
+        ReadRowColors(&g_palette);
+        ReadHeaderColor(&g_palette);
     } else {
         ZeroMemory(&g_palette, sizeof g_palette);
         g_palette.color[THEME_TEXT] = GetSysColor(COLOR_WINDOWTEXT);
@@ -258,7 +283,7 @@ static void UpdatePalette(void)
         /* A contrast theme's face and field can be the same color: its text color stays visible on the face. */
         g_palette.color[THEME_SEPARATOR] = GetSysColor(g_highContrast ? COLOR_BTNTEXT : COLOR_WINDOW);
         g_palette.divider = LIGHT_DIVIDER;
-        if (!g_highContrast) ReadRowColors(&g_palette, L"Explorer::ListView");
+        if (!g_highContrast) ReadRowColors(&g_palette);
     }
     if (g_brush[0] && memcmp(&previous, &g_palette, sizeof g_palette) == 0) return;
     for (i = 0; i < THEME_COLORS; i++) {
@@ -369,6 +394,13 @@ static void RoundedBox(HDC dc, const RECT *rc, int radius, COLORREF fill, COLORR
     void *graphics = NULL, *path = NULL, *brush = NULL, *pen = NULL;
     float inset = width > 0 ? (width - 1) / 2.0f : 0, diameter, left, top, right, bottom;
     radius = max(0, min(radius, min(rc->right - rc->left, rc->bottom - rc->top) / 2));
+    if (!radius) {   /* GDI+ draws nothing around an arc of no size */
+        RECT inside = *rc;
+        InflateRect(&inside, -width, -width);
+        FillSolid(dc, rc, width > 0 ? frame : fill);
+        if (!IsRectEmpty(&inside)) FillSolid(dc, &inside, fill);
+        return;
+    }
     diameter = 2.0f * radius;
     left = rc->left + inset;
     top = rc->top + inset;
@@ -872,15 +904,162 @@ UINT Theme_TrackDropDown(HWND owner, HMENU menu, const RECT *screenBox)
     return command;
 }
 
-/* A dark push button (see Theme_DrawButton), with its focus rectangle. */
+/* ------------------------------------------------- the button that has news */
+
+#define ACCENT_FRAME_MS    33
+#define ACCENT_LOW         107   /* of 255: the orange its frame keeps between two breaths */
+#define ACCENT_HOT_LIGHT   46    /* the white in its frame then */
+#define ACCENT_SAMPLE_DIPS 24    /* the side of the button drawn to learn Windows' */
+
+/* `from`, with `part` 255ths of the way to `to`. */
+static COLORREF Mix(COLORREF from, COLORREF to, int part)
+{
+    return RGB((GetRValue(from) * (255 - part) + GetRValue(to) * part + 127) / 255,
+               (GetGValue(from) * (255 - part) + GetGValue(to) * part + 127) / 255,
+               (GetBValue(from) * (255 - part) + GetBValue(to) * part + 127) / 255);
+}
+
+/* Light mode: how this Windows draws its own push button, so that the one
+ * with news only differs by its colors. */
+typedef struct LightButton {
+    UINT     dpi;       /* the scale it was drawn at; 0: not yet */
+    COLORREF fill;
+    int      inset;     /* from its rectangle to its frame */
+    BOOL     rounded;   /* Windows 11's corners; square before */
+} LightButton;
+
+static const LightButton *NativeLightButton(HWND owner)
+{
+    static LightButton known;
+    const COLORREF around = RGB(0xFF, 0x00, 0xFF);
+    const UINT dpi = GetDpiForWindow(owner);
+    int side = ScaleForWindow(owner, ACCENT_SAMPLE_DIPS), x;
+    RECT rc = { 0, 0, side, side };
+    ThemeBuffer buffer;
+    HTHEME theme;
+    HDC dc;
+    if (known.dpi == dpi) return &known;
+    known.dpi = dpi;
+    known.fill = GetSysColor(COLOR_WINDOW);
+    known.inset = 0;
+    known.rounded = TRUE;
+    if ((theme = OpenThemeData(owner, L"Button")) == NULL) return &known;
+    dc = Theme_BufferBegin(&buffer, NULL, &rc);
+    if (buffer.dc) {
+        FillSolid(dc, &rc, around);
+        DrawThemeBackground(theme, dc, BP_PUSHBUTTON, PBS_NORMAL, &rc, NULL);
+        known.fill = GetPixel(dc, side / 2, side / 2);
+        for (x = 0; x < side / 4 && GetPixel(dc, x, side / 2) == around; x++) {}
+        known.inset = x;
+        known.rounded = GetPixel(dc, x, x) == around;
+        Theme_BufferEnd(&buffer);
+    }
+    CloseThemeData(theme);
+    return &known;
+}
+
+/* The face of a button with news: any other button's, its frame in Claude's
+ * orange (`lit` of 255), an orange tint under the mouse, all orange when
+ * pressed. Turned off, or in high contrast, it is a button like the others. */
+static void AccentFace(HWND owner, HDC dc, const RECT *rc, UINT state, int lit)
+{
+    const COLORREF orange = THEME_ACCENT_ORANGE, white = RGB(0xFF, 0xFF, 0xFF);
+    const LightButton *native = g_dark ? NULL : NativeLightButton(owner);
+    const COLORREF rest = native ? native->fill : g_palette.button;
+    const BOOL pressed = (state & THEME_BUTTON_PRESSED) != 0, hot = (state & THEME_BUTTON_HOT) != 0;
+    COLORREF fill = pressed ? orange : hot ? Mix(rest, orange, THEME_ACCENT_HOT_FILL) : rest;
+    COLORREF frame = pressed ? orange : hot ? Mix(orange, white, ACCENT_HOT_LIGHT) : Mix(Mix(rest, orange, ACCENT_LOW), orange, lit);
+    RECT box = *rc;
+    /* Around its corners, what is behind it: light, as Windows draws its own. */
+    if (!native) FillRect(dc, rc, g_brush[THEME_FACE]);
+    else DrawThemeParentBackground(owner, dc, rc);
+    if (native) InflateRect(&box, -native->inset, -native->inset);
+    RoundedBox(dc, &box, !native || native->rounded ? CornerRadius(owner) : 0, fill, frame, LineWidth(owner));
+    SetTextColor(dc, pressed ? white : g_palette.color[THEME_TEXT]);
+}
+
+static BOOL HasAccent(HWND button)
+{
+    return !g_highContrast && GetPropW(button, THEME_ACCENT_PROP) != NULL;
+}
+
+/* How lit its frame is now, of 255. */
+static int AccentLit(HWND button)
+{
+    const ULONGLONG since = (ULONGLONG)(ULONG_PTR)GetPropW(button, THEME_ACCENT_PROP);
+    return since <= THEME_ACCENT_STILL ? 255 : Core_Breath(GetTickCount64() - since, THEME_ACCENT_BREATH_MS);
+}
+
+static void StopBreathing(HWND button)
+{
+    KillTimer(button, THEME_ACCENT_TIMER);
+    SetPropW(button, THEME_ACCENT_PROP, (HANDLE)(ULONG_PTR)THEME_ACCENT_STILL);
+    InvalidateRect(button, NULL, FALSE);
+}
+
+/* It breathes from the light it stays at, back to it: neither end shows.
+ * Windows' own setting for animations is followed. */
+static void StartBreathing(HWND button)
+{
+    BOOL animations = TRUE;
+    if (g_highContrast || !IsWindowEnabled(button)) return;
+    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) || !animations) return;
+    SetPropW(button, THEME_ACCENT_PROP, (HANDLE)(ULONG_PTR)GetTickCount64());
+    SetTimer(button, THEME_ACCENT_TIMER, ACCENT_FRAME_MS, NULL);
+}
+
+static LRESULT CALLBACK AccentSubclass(HWND button, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref)
+{
+    (void)ref;
+    switch (msg) {
+    case WM_SHOWWINDOW:
+        if (wp) StartBreathing(button);
+        else StopBreathing(button);
+        break;
+    case WM_ENABLE:
+        if (!wp) StopBreathing(button);
+        break;
+    case WM_TIMER:
+        if (wp != THEME_ACCENT_TIMER) break;
+        if (GetTickCount64() - (ULONGLONG)(ULONG_PTR)GetPropW(button, THEME_ACCENT_PROP) >= THEME_ACCENT_BREATHS * THEME_ACCENT_BREATH_MS)
+            StopBreathing(button);
+        else InvalidateRect(button, NULL, FALSE);
+        return 0;
+    case WM_NCDESTROY:
+        KillTimer(button, THEME_ACCENT_TIMER);
+        RemovePropW(button, THEME_ACCENT_PROP);
+        RemoveWindowSubclass(button, AccentSubclass, id);
+        break;
+    }
+    return DefSubclassProc(button, msg, wp, lp);
+}
+
+void Theme_SetAccent(HWND button)
+{
+    if (SetWindowSubclass(button, AccentSubclass, ACCENT_SUBCLASS, 0)) SetPropW(button, THEME_ACCENT_PROP, (HANDLE)(ULONG_PTR)THEME_ACCENT_STILL);
+}
+
+/* The user comes back to a window: its buttons with news breathe again. */
+static BOOL CALLBACK BreatheAgain(HWND child, LPARAM unused)
+{
+    (void)unused;
+    if (HasAccent(child) && IsWindowVisible(child)) StartBreathing(child);
+    return TRUE;
+}
+
+/* A push button drawn here (see Theme_DrawButton), off screen first, with its
+ * focus rectangle: every dark one, and the light ones with news. */
 static LRESULT ButtonCustomDraw(const NMCUSTOMDRAW *customDraw)
 {
     WCHAR text[512];
     HWND button = customDraw->hdr.hwndFrom;
+    HFONT font = (HFONT)SendMessageW(button, WM_GETFONT, 0, 0);
+    ThemeBuffer buffer;
+    HDC dc;
     BOOL showFocus;
     UINT format, state = 0;
-    RECT focus = customDraw->rc;
-    if (customDraw->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
+    RECT focus = customDraw->rc, label = customDraw->rc;
+    if (customDraw->dwDrawStage != CDDS_PREPAINT || (!g_dark && !IsWindowEnabled(button))) return CDRF_DODEFAULT;
     if (!IsWindowEnabled(button)) state |= THEME_BUTTON_DISABLED;
     if (customDraw->uItemState & CDIS_SELECTED) state |= THEME_BUTTON_PRESSED;
     if (customDraw->uItemState & CDIS_HOT) state |= THEME_BUTTON_HOT;
@@ -888,13 +1067,20 @@ static LRESULT ButtonCustomDraw(const NMCUSTOMDRAW *customDraw)
         state |= THEME_BUTTON_DEFAULT;
     GetWindowTextW(button, text, ARRAYSIZE(text));
     format = TextFormatForCues(button, DT_SINGLELINE | DT_CENTER | DT_VCENTER, &showFocus);
-    Theme_DrawButton(button, customDraw->hdc, &customDraw->rc, text, (HFONT)SendMessageW(button, WM_GETFONT, 0, 0), state, format);
+    dc = Theme_BufferBegin(&buffer, customDraw->hdc, &customDraw->rc);
+    if (HasAccent(button) && !(state & THEME_BUTTON_DISABLED)) {
+        AccentFace(button, dc, &customDraw->rc, state, AccentLit(button));
+        DrawLabel(dc, text, font, &label, format);
+    } else {
+        Theme_DrawButton(button, dc, &customDraw->rc, text, font, state, format);
+    }
     if ((customDraw->uItemState & CDIS_FOCUS) && showFocus) {
         InflateRect(&focus, -FocusRectangleInset(button), -FocusRectangleInset(button));
-        SetTextColor(customDraw->hdc, g_palette.color[THEME_TEXT]);
-        SetBkColor(customDraw->hdc, g_palette.button);
-        DrawFocusRect(customDraw->hdc, &focus);
+        SetTextColor(dc, g_palette.color[THEME_TEXT]);
+        SetBkColor(dc, g_dark ? g_palette.button : NativeLightButton(button)->fill);
+        DrawFocusRect(dc, &focus);
     }
+    Theme_BufferEnd(&buffer);
     return CDRF_SKIPDEFAULT;
 }
 
@@ -1592,7 +1778,8 @@ static WCHAR *TableCellText(HWND list, int row, int column, WCHAR *local, int lo
 }
 
 /* A row's check box (the theme's glyph, where Windows draws its state
- * image) or other state image, and its icon, at the native item geometry. */
+ * image, but in the middle of the row, level with its text) or other state
+ * image, and its icon, at the native item geometry. */
 static void PaintTableRowImages(HWND list, HDC dc, const RECT *bounds, const LVITEMW *item)
 {
     HIMAGELIST images = ListView_GetImageList(list, LVSIL_SMALL), states = ListView_GetImageList(list, LVSIL_STATE);
@@ -1607,13 +1794,8 @@ static void PaintTableRowImages(HWND list, HDC dc, const RECT *bounds, const LVI
             theme = CheckBoxGlyphMetrics(list, dc, checkState, &glyph);
         if (theme) {
             RECT check;
-            TEXTMETRICW metrics;
-            int contentHeight, imageWidth, imageHeight;
-            GetTextMetricsW(dc, &metrics);
-            contentHeight = metrics.tmHeight;
-            if (images && ImageList_GetIconSize(images, &imageWidth, &imageHeight)) contentHeight = max(contentHeight, imageHeight);
             check.left = icon.left - max(width, GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(list)));
-            check.top = bounds->top + max(0, (contentHeight - glyph.cy + 1) / 2);
+            check.top = bounds->top + max(0, (bounds->bottom - bounds->top - glyph.cy + 1) / 2);
             check.right = check.left + glyph.cx;
             check.bottom = check.top + glyph.cy;
             DrawThemeBackground(theme, dc, BP_CHECKBOX, checkState, &check, NULL);
@@ -1706,20 +1888,49 @@ static BOOL HeaderTableEdge(HWND header, int *x)
     return TRUE;
 }
 
+/* A header item's state in the theme: pressed, which the header tells its
+ * custom draw, or under the mouse, which it does not (FollowHeader). */
+static int HeaderItemState(const NMCUSTOMDRAW *customDraw)
+{
+    if (customDraw->uItemState & CDIS_SELECTED) return HIS_PRESSED;
+    return (DWORD_PTR)GetPropW(customDraw->hdr.hwndFrom, HOT_PROP) == customDraw->dwItemSpec + 1 ? HIS_HOT : HIS_NORMAL;
+}
+
 /* Light mode: each native header item, then its share of the table's edge. */
 static LRESULT LightHeaderCustomDraw(const NMCUSTOMDRAW *customDraw)
 {
     HWND header = customDraw->hdr.hwndFrom;
     RECT rc;
-    int edge, state;
+    int edge;
     if (customDraw->dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYPOSTPAINT;
     if (customDraw->dwDrawStage != CDDS_ITEMPOSTPAINT || !HeaderTableEdge(header, &edge) ||
         !TableColumnBounds(header, (int)customDraw->dwItemSpec, &rc) || edge <= rc.left || edge > rc.right)
         return CDRF_DODEFAULT;
-    state = (customDraw->uItemState & CDIS_SELECTED) ? HIS_PRESSED : (customDraw->uItemState & CDIS_HOT) ? HIS_HOT : HIS_NORMAL;
     if (g_highContrast) PaintTableSide(customDraw->hdc, edge, rc.top, rc.bottom, GetSysColor(COLOR_BTNFACE));
-    else PaintHeaderSide(header, customDraw->hdc, &rc, edge, state);
+    else PaintHeaderSide(header, customDraw->hdc, &rc, edge, HeaderItemState(customDraw));
     return CDRF_DODEFAULT;
+}
+
+/* A dark header item under the mouse or pressed, where a click sorts, and
+ * the arrow of the column the table is sorted by, in the middle of its top
+ * edge: as Windows' theme draws them. */
+static void PaintHeaderStates(HWND header, HDC dc, const RECT *bounds, int state, int format)
+{
+    const int arrowState = (format & HDF_SORTUP) ? HSAS_SORTEDUP : HSAS_SORTEDDOWN;
+    HTHEME theme;
+    SIZE size;
+    RECT arrow;
+    if (state == HIS_NORMAL && !(format & (HDF_SORTUP | HDF_SORTDOWN))) return;
+    if ((theme = OpenThemeData(header, L"Header")) == NULL) return;
+    if (state != HIS_NORMAL) DrawThemeBackground(theme, dc, HP_HEADERITEM, state, bounds, NULL);
+    if ((format & (HDF_SORTUP | HDF_SORTDOWN)) && SUCCEEDED(GetThemePartSize(theme, dc, HP_HEADERSORTARROW, arrowState, NULL, TS_DRAW, &size))) {
+        arrow.left = bounds->left + (bounds->right - bounds->left - size.cx + 1) / 2;
+        arrow.top = bounds->top;
+        arrow.right = arrow.left + size.cx;
+        arrow.bottom = arrow.top + size.cy;
+        DrawThemeBackground(theme, dc, HP_HEADERSORTARROW, arrowState, &arrow, NULL);
+    }
+    CloseThemeData(theme);
 }
 
 /* Dark mode: an item's fill, its divider (where the rows draw theirs; none
@@ -1729,6 +1940,8 @@ static LRESULT PaintDarkHeaderItem(const NMCUSTOMDRAW *customDraw)
     WCHAR text[128];
     HDITEMW item;
     HWND header = customDraw->hdr.hwndFrom;
+    ThemeBuffer buffer;
+    HDC dc;
     RECT rc, divider;
     HGDIOBJ old;
     int pad = ScaleForWindow(header, HEADER_TEXT_INSET_DIPS);
@@ -1739,21 +1952,23 @@ static LRESULT PaintDarkHeaderItem(const NMCUSTOMDRAW *customDraw)
     item.cchTextMax = ARRAYSIZE(text);
     text[0] = 0;
     Header_GetItem(header, (int)customDraw->dwItemSpec, &item);
-    FillSolid(customDraw->hdc, &rc, g_palette.header);
+    dc = Theme_BufferBegin(&buffer, customDraw->hdc, &rc);
+    FillSolid(dc, &rc, g_palette.header);
+    PaintHeaderStates(header, dc, &rc, HeaderItemState(customDraw), item.fmt);
     if ((int)customDraw->dwItemSpec != LastHeaderColumn(header)) {
         divider = rc;
         divider.left = rc.right - DIVIDER_FROM_EDGE_PX;
         divider.right = divider.left + 1;
-        FillSolid(customDraw->hdc, &divider, g_palette.divider);
+        FillSolid(dc, &divider, g_palette.divider);
     }
     rc.left += pad;
     rc.right -= pad;
-    old = SelectObject(customDraw->hdc, (HFONT)SendMessageW(header, WM_GETFONT, 0, 0));
-    SetBkMode(customDraw->hdc, TRANSPARENT);
-    SetTextColor(customDraw->hdc, g_palette.color[THEME_TEXT]);
-    DrawTextW(customDraw->hdc, text, -1, &rc,
-              DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | ColumnAlignment(item.fmt) | Localize_ReadingFlags());
-    SelectObject(customDraw->hdc, old);
+    old = SelectObject(dc, (HFONT)SendMessageW(header, WM_GETFONT, 0, 0));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, g_palette.color[THEME_TEXT]);
+    DrawTextW(dc, text, -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | ColumnAlignment(item.fmt) | Localize_ReadingFlags());
+    SelectObject(dc, old);
+    Theme_BufferEnd(&buffer);
     return CDRF_SKIPDEFAULT;
 }
 
@@ -1796,6 +2011,24 @@ static BOOL ColumnDragged(HWND list, int column)
 {
     const TableState *table = (const TableState *)GetPropW(list, TABLE_STATE_PROP);
     return table && table->dragging && table->trackedColumn == column;
+}
+
+/* The column a table is sorted by, shown in its header. */
+void Theme_ShowSort(HWND list, int column, BOOL descending)
+{
+    HWND header = ListView_GetHeader(list);
+    int i, columns = Header_GetItemCount(header);
+    for (i = 0; i < columns; i++) {
+        HDITEMW item = { 0 };
+        int format;
+        item.mask = HDI_FORMAT;
+        if (!Header_GetItem(header, i, &item)) continue;
+        format = item.fmt & ~(HDF_SORTUP | HDF_SORTDOWN);
+        if (i == column) format |= descending ? HDF_SORTDOWN : HDF_SORTUP;
+        if (format == item.fmt) continue;
+        item.fmt = format;
+        Header_SetItem(header, i, &item);
+    }
 }
 
 static BOOL LastColumnFit(HWND list, int minimum, int column, int width, int *last, int *fit);
@@ -2288,8 +2521,9 @@ static BOOL ScrollingItself(HWND window)
 
 #define FRAME_COMBO  1   /* a drop-down list: drawn here whole (PaintDropDownList) */
 #define FRAME_CENTER 2   /* a one-line edit: its text centered in its height */
-#define FRAME_BARE   4   /* a scrolling control whose frame is omitted in dark mode */
+#define FRAME_OURS   4   /* a scrolling control made with a frame: Windows draws its scroll bars, PaintFrame its frame */
 #define FRAME_EDIT   8   /* native edit layout and glyphs, one buffered paint */
+#define FRAME_HEADER 16  /* a table's header: the title under the mouse is followed */
 
 typedef struct ControlCorners {
     HRGN original;
@@ -2365,42 +2599,44 @@ static HBRUSH EditBrush(HWND edit, HDC dc)
     return brush ? brush : GetSysColorBrush(still ? COLOR_3DFACE : COLOR_WINDOW);
 }
 
-/* An edit's non-client area, but its scroll bars. Outside a contrast theme a
- * rounded frame follows the window: in dark mode the field reaches the edge
- * (no line), in light mode a line in the theme's border color for the
- * edit's state. A contrast theme keeps the native frame; the margins inside
- * it are filled in the edit's fill, as they are under the rounded frame,
- * whose anti-aliased corners blend into them. `given` is a window DC
- * (WM_PRINT), or NULL. */
-static void PaintEditFrame(HWND edit, HDC given)
+/* The non-client area, but its scroll bars, of an edit or of a scrolling
+ * control made with a frame. Outside a contrast theme a rounded frame
+ * follows the window: in dark mode the field reaches the edge (no line), in
+ * light mode a line in the color of an edit's border in its state. A
+ * contrast theme keeps the native frame; the margins inside it are filled in
+ * the control's fill, as they are under the rounded frame, whose
+ * anti-aliased corners blend into them. `given` is a window DC (WM_PRINT),
+ * or NULL. */
+static void PaintFrame(HWND control, HDC given)
 {
     static const LONG kBars[] = { OBJID_VSCROLL, OBJID_HSCROLL };
     RECT window, client;
-    HDC dc = given ? given : GetWindowDC(edit);
+    HDC dc = given ? given : GetWindowDC(control);
     HBRUSH brush;
-    UINT dpi = GetDpiForWindow(edit);
+    BOOL edit = IsClass(control, WC_EDITW);
+    UINT dpi = GetDpiForWindow(control);
     int saved, i, nativeFrame = 0;
     if (!dc) return;
-    if (!g_dark && (GetWindowLongW(edit, GWL_EXSTYLE) & WS_EX_CLIENTEDGE)) nativeFrame = GetSystemMetricsForDpi(SM_CXEDGE, dpi);
-    else if (!g_dark && (GetWindowLongW(edit, GWL_STYLE) & WS_BORDER)) nativeFrame = GetSystemMetricsForDpi(SM_CXBORDER, dpi);
+    if (!g_dark && (GetWindowLongW(control, GWL_EXSTYLE) & WS_EX_CLIENTEDGE)) nativeFrame = GetSystemMetricsForDpi(SM_CXEDGE, dpi);
+    else if (!g_dark && (GetWindowLongW(control, GWL_STYLE) & WS_BORDER)) nativeFrame = GetSystemMetricsForDpi(SM_CXBORDER, dpi);
     saved = SaveDC(dc);
-    GetWindowRect(edit, &window);
-    GetClientRect(edit, &client);
-    MapWindowPoints(edit, NULL, (POINT *)&client, 2);
+    GetWindowRect(control, &window);
+    GetClientRect(control, &client);
+    MapWindowPoints(control, NULL, (POINT *)&client, 2);
     OffsetRect(&client, -window.left, -window.top);
     ExcludeClipRect(dc, client.left, client.top, client.right, client.bottom);
     for (i = 0; i < (int)ARRAYSIZE(kBars); i++) {
         SCROLLBARINFO bar;
         ZeroMemory(&bar, sizeof bar);
         bar.cbSize = sizeof bar;
-        if (GetScrollBarInfo(edit, kBars[i], &bar) && !(bar.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN))) {
+        if (GetScrollBarInfo(control, kBars[i], &bar) && !(bar.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN))) {
             OffsetRect(&bar.rcScrollBar, -window.left, -window.top);
             ExcludeClipRect(dc, bar.rcScrollBar.left, bar.rcScrollBar.top, bar.rcScrollBar.right, bar.rcScrollBar.bottom);
         }
     }
     OffsetRect(&window, -window.left, -window.top);
     InflateRect(&window, -nativeFrame, -nativeFrame);
-    brush = EditBrush(edit, dc);
+    brush = edit ? EditBrush(control, dc) : g_brush[THEME_FIELD];
     FillRect(dc, &window, brush);
     if (!g_highContrast) {
         LOGBRUSH brushInfo = { 0 };
@@ -2409,18 +2645,18 @@ static void PaintEditFrame(HWND edit, HDC given)
         if (GetObjectW(brush, sizeof brushInfo, &brushInfo) && brushInfo.lbStyle == BS_SOLID) fill = brushInfo.lbColor;
         frame = fill;
         if (!g_dark) {
-            int state = !IsWindowEnabled(edit) ? EPSN_DISABLED : GetFocus() == edit ? EPSN_FOCUSED : EPSN_NORMAL;
+            int state = !IsWindowEnabled(control) ? EPSN_DISABLED : edit && GetFocus() == control ? EPSN_FOCUSED : EPSN_NORMAL;
             frame = GetSysColor(COLOR_WINDOWFRAME);
-            theme = OpenThemeData(edit, L"Edit");
+            theme = OpenThemeData(control, L"Edit");
             if (theme) GetThemeColor(theme, EP_EDITBORDER_NOSCROLL, state, TMT_BORDERCOLOR, &frame);
         }
         /* Native client margins and scroll-bar rectangles keep their own layout. */
         InflateRect(&window, nativeFrame, nativeFrame);
-        RoundedBox(dc, &window, CornerRadius(edit), fill, frame, g_dark ? 0 : LineWidth(edit));
+        RoundedBox(dc, &window, CornerRadius(control), fill, frame, g_dark ? 0 : LineWidth(control));
         if (theme) CloseThemeData(theme);
     }
     RestoreDC(dc, saved);
-    if (!given) ReleaseDC(edit, dc);
+    if (!given) ReleaseDC(control, dc);
 }
 
 #define MADE_RECORDED 1
@@ -2445,7 +2681,7 @@ static INT_PTR RecordedFrameFlags(HWND control)
 /* A list, tree, list box or multi-line edit scrolls. In dark mode it has no
  * frame: its field and its scroll bars reach its edges (a frame painted in
  * the field's color would leave a line around the scroll bar). In light mode
- * it has the frame it was made with (`made`). */
+ * it keeps the room of the frame it was made with (`made`). */
 static void FitFrame(HWND control, INT_PTR made)
 {
     LONG style = GetWindowLongW(control, GWL_STYLE), extendedStyle = GetWindowLongW(control, GWL_EXSTYLE), wantStyle, wantExtendedStyle;
@@ -2794,7 +3030,7 @@ static void PrintEdit(HWND edit, HDC target, LPARAM flags)
     if (dc != target) BitBlt(dc, 0, 0, window.right, window.bottom, target, 0, 0, SRCCOPY);
     /* The client is painted once, below, not also through the native print. */
     DefSubclassProc(edit, WM_PRINT, (WPARAM)dc, flags & ~(LPARAM)PRF_CLIENT);
-    if (flags & PRF_NONCLIENT) PaintEditFrame(edit, dc);
+    if (flags & PRF_NONCLIENT) PaintFrame(edit, dc);
     if (flags & PRF_CLIENT) {
         saved = SaveDC(dc);
         GetViewportOrgEx(dc, &origin);
@@ -2999,20 +3235,49 @@ static void FollowEdit(HWND edit, UINT msg, WPARAM wp, LPARAM lp, DWORD_PTR fram
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
     case WM_ENABLE:
-        PaintEditFrame(edit, NULL);
+        PaintFrame(edit, NULL);
         break;
     /* A themed edit redraws its native frame when the mouse comes or goes;
      * the frame drawn here follows it then, not on every move. */
     case WM_MOUSEMOVE:
         if (!GetPropW(edit, HOT_PROP)) {
             SetPropW(edit, HOT_PROP, (HANDLE)1);
-            PaintEditFrame(edit, NULL);
+            PaintFrame(edit, NULL);
         }
         break;
     case WM_MOUSELEAVE:
         RemovePropW(edit, HOT_PROP);
-        PaintEditFrame(edit, NULL);
+        PaintFrame(edit, NULL);
         break;
+    }
+}
+
+/* The title under the mouse, where a click sorts (HOT_PROP). While a button
+ * is down, the header shows what it presses or drags. */
+static void FollowHeader(HWND header, UINT msg, WPARAM wp, LPARAM lp)
+{
+    const int before = (int)(INT_PTR)GetPropW(header, HOT_PROP);
+    int titles[2], hot = 0, i;
+    if (msg != WM_MOUSELEAVE && (msg != WM_MOUSEMOVE || (wp & MK_LBUTTON))) return;
+    if (msg == WM_MOUSEMOVE && (GetWindowLongW(header, GWL_STYLE) & HDS_BUTTONS)) {
+        HDHITTESTINFO hit = { 0 };
+        hit.pt.x = (short)LOWORD(lp);
+        hit.pt.y = (short)HIWORD(lp);
+        hot = (int)SendMessageW(header, HDM_HITTEST, 0, (LPARAM)&hit) + 1;   /* 0: none */
+    }
+    if (hot == before) return;
+    if (hot) {
+        TRACKMOUSEEVENT track = { sizeof track, TME_LEAVE, header, 0 };
+        SetPropW(header, HOT_PROP, (HANDLE)(INT_PTR)hot);
+        TrackMouseEvent(&track);
+    } else {
+        RemovePropW(header, HOT_PROP);
+    }
+    titles[0] = before;
+    titles[1] = hot;
+    for (i = 0; i < 2; i++) {
+        RECT title;
+        if (titles[i] && Header_GetItemRect(header, titles[i] - 1, &title)) InvalidateRect(header, &title, FALSE);
     }
 }
 
@@ -3048,16 +3313,15 @@ static LRESULT CALLBACK ChildSubclass(HWND control, UINT msg, WPARAM wp, LPARAM 
         }
     }
     if ((frame & FRAME_EDIT) && EditDrawing(control, msg, wp, lp, &result)) return result;
-    /* A scrolling control without its frame (FRAME_BARE: dark mode) leaves
-     * its non-client area, its scroll bars only, to Windows: the control's
-     * own painting would draw the frame it was made with. An edit's rounded
-     * frame is drawn over it. */
-    if ((frame & FRAME_BARE) && msg == WM_NCPAINT) {
+    /* The control's own painting would draw the frame it was made with:
+     * Windows draws its scroll bars alone, and the frame here goes over. */
+    if ((frame & FRAME_OURS) && msg == WM_NCPAINT) {
         result = DefWindowProcW(control, msg, wp, lp);
-        if (frame & FRAME_EDIT) PaintEditFrame(control, NULL);
+        PaintFrame(control, NULL);
         return result;
     }
     if ((frame & FRAME_COMBO) && ComboInput(control, msg, wp, lp, &result)) return result;
+    if (frame & FRAME_HEADER) FollowHeader(control, msg, wp, lp);
     switch (msg) {
     case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN:
@@ -3831,6 +4095,7 @@ static LRESULT CALLBACK DialogSubclass(HWND dialog, UINT msg, WPARAM wp, LPARAM 
     if ((msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) || (msg == WM_ENABLE && !wp) ||
         (msg == WM_SHOWWINDOW && !wp) || msg == WM_CANCELMODE || msg == WM_ENTERMENULOOP || msg == WM_ENTERSIZEMOVE)
         EnumChildWindows(dialog, HideDialogTip, 0);
+    if (msg == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE && !lp) EnumChildWindows(dialog, BreatheAgain, 0);   /* back from another program */
     if (msg == WM_GETFONT) {
         HFONT font = (HFONT)GetPropW(dialog, DIALOG_FONT_PROP);
         if (font) return (LRESULT)font;
@@ -3849,7 +4114,7 @@ static LRESULT CALLBACK DialogSubclass(HWND dialog, UINT msg, WPARAM wp, LPARAM 
     }
     if (msg == WM_NOTIFY && ((const NMHDR *)lp)->code == NM_CUSTOMDRAW) {
         HWND from = ((const NMHDR *)lp)->hwndFrom;
-        if (g_dark && IsPushButton(from)) return ButtonCustomDraw((const NMCUSTOMDRAW *)lp);
+        if ((g_dark || HasAccent(from)) && IsPushButton(from)) return ButtonCustomDraw((const NMCUSTOMDRAW *)lp);
         if (g_dark && IsCheckBox(from)) return CheckBoxCustomDraw((const NMCUSTOMDRAW *)lp);
         if (IsClass(from, WC_LISTVIEWW)) return ListCustomDraw((NMLVCUSTOMDRAW *)lp);
     } else if (msg == WM_NCDESTROY) {
@@ -4352,10 +4617,11 @@ static const MainButton kMainStatusAction = { IDC_STATUS_ACTION, { L"&Get Claude
 static const MainButton kMainUninstall = { IDC_UNINSTALL, { L"&Uninstall\x2026", NULL } };
 static const MainButton kMainUpdate = { IDC_UPDATE, { L"U&pdate", NULL } };
 static const MainButton kMainClose = { IDCANCEL, { L"Close", NULL } };
+static const MainButton kMainCleanup = { IDC_S_CLEANUP, { L"&Clean up\x2026", NULL } };
 
 const WCHAR *Theme_MainCaption(int id, int state)
 {
-    static const MainButton *const single[] = { &kMainSessions, &kMainLanguage, &kMainStatusAction, &kMainUninstall, &kMainUpdate, &kMainClose };
+    static const MainButton *const single[] = { &kMainSessions, &kMainLanguage, &kMainStatusAction, &kMainUninstall, &kMainUpdate, &kMainClose, &kMainCleanup };
     const MainButton *button = NULL;
     size_t i;
     for (i = 0; i < ARRAYSIZE(kMainActions); i++)
@@ -4405,7 +4671,7 @@ typedef struct MainBudget {
     BOOL initialized, measuring;
     SIZE minimum;
     int margin, gap, sideGap, sidebar, headerHeight, buttonHeight, headerRow;
-    int sessionsWidth, languageWidth, statusActionWidth, uninstallWidth, updateWidth, closeWidth;
+    int sessionsWidth, languageWidth, statusActionWidth, uninstallWidth, updateWidth, closeWidth, cleanupWidth;
     int profileWidth, roleWidth, dataMinimum, profilesPane, detailsPane, archivedWidth;
     int shortcutWidth[ARRAYSIZE(kMainShortcuts)], shortcutTotal, noteHeight, groupHeight, minimumBody, footerHeight;
 } MainBudget;
@@ -4493,7 +4759,7 @@ static ULONGLONG MainFontKey(HWND dialog)
 {
     static const int kControls[] = { IDC_OPEN, IDC_NEW, IDC_EDIT, IDC_DELETE, IDC_DEFAULT, IDC_SC_DESKTOP,
         IDC_SC_SAVEAS, IDC_SC_PIN, IDC_SC_START, IDC_SESSIONS, IDC_LANGUAGE, IDC_STATUS_ACTION, IDC_UNINSTALL,
-        IDC_UPDATE, IDCANCEL, IDC_S_ARCHIVED, IDC_S_SEARCH, IDC_S_DETAILS, IDC_NOTE, IDC_ABOUT };
+        IDC_UPDATE, IDCANCEL, IDC_S_CLEANUP, IDC_S_ARCHIVED, IDC_S_SEARCH, IDC_S_DETAILS, IDC_NOTE, IDC_ABOUT };
     HWND list = MainViewContent(dialog, IDC_LIST);
     ULONGLONG key = Core_HashBytes(CORE_HASH_START, &g_dark, sizeof g_dark);
     size_t i;
@@ -4597,6 +4863,7 @@ static void MeasureMainButtons(HWND dialog, const DialogBase *base, MainBudget *
     MainButtonBudget(dialog, base, dpi, &kMainUninstall, &budget->uninstallWidth, &height);
     MainButtonBudget(dialog, base, dpi, &kMainUpdate, &budget->updateWidth, &height);
     MainButtonBudget(dialog, base, dpi, &kMainClose, &budget->closeWidth, &height);
+    MainButtonBudget(dialog, base, dpi, &kMainCleanup, &budget->cleanupWidth, &height);
 }
 
 /* The sessions view's panes: the profiles' side bar and the details as in
@@ -4613,7 +4880,7 @@ static int MeasureSessionsPanes(HWND dialog, const DialogBase *base, MainBudget 
     int searchWidth, textWidth, tallestFont;
     MainCheckBoxBudget(GetDlgItem(dialog, IDC_S_ARCHIVED), &budget->archivedWidth, archivedHeight);
     LayoutSourceRect(dialog, base, GetDlgItem(dialog, IDC_S_PROFILES), dpi, &source);
-    budget->profilesPane = source.right - source.left;
+    budget->profilesPane = max(source.right - source.left, budget->cleanupWidth);
     LayoutSourceRect(dialog, base, details, dpi, &source);
     budget->detailsPane = max(source.right - source.left,
         max(MainKeyWidth(details, kSessionsCaptions[SESSIONS_DELETE_EVERYWHERE], NULL) + MulDiv(DETAILS_PADDING_DIPS, (int)dpi, 96),
@@ -4798,9 +5065,9 @@ static void PlaceMainFooter(MainMoves *moves, const MainBudget *budget, const Ma
                      area->footerTop + budget->footerHeight - aboutTop);
 }
 
-/* The sessions: profiles, tree and details down to the footer; above the
- * tree, the search box and "Show archived", as wide as its caption in the
- * current language. */
+/* The sessions: profiles, tree and details down to the footer; under the
+ * profiles, the clean-up's button; above the tree, the search box and "Show
+ * archived", as wide as its caption in the current language. */
 static void PlaceSessionsView(MainMoves *moves, const MainBudget *budget, const MainArea *area)
 {
     HWND dialog = moves->dialog, archived = GetDlgItem(dialog, IDC_S_ARCHIVED);
@@ -4809,7 +5076,9 @@ static void PlaceSessionsView(MainMoves *moves, const MainBudget *budget, const 
     int treeLeft = area->left + budget->profilesPane + gap, treeRight = detailsLeft - gap;
     int archivedRight = treeRight - MulDiv(ARCHIVED_INSET_DIPS, (int)budget->dpi, 96);
     int archivedWidth = Theme_CheckBoxSize(archived, &ideal) && ideal.cx > 0 ? ideal.cx : budget->archivedWidth;
-    PlaceMainControl(moves, GetDlgItem(dialog, IDC_S_PROFILES), area->left, area->bodyTop, budget->profilesPane, bottom - area->bodyTop);
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_S_PROFILES), area->left, area->bodyTop, budget->profilesPane,
+                     bottom - budget->buttonHeight - gap - area->bodyTop);
+    PlaceMainControl(moves, GetDlgItem(dialog, IDC_S_CLEANUP), area->left, bottom - budget->buttonHeight, budget->profilesPane, budget->buttonHeight);
     PlaceMainControl(moves, GetDlgItem(dialog, IDC_S_DETAILS), detailsLeft, area->bodyTop, budget->detailsPane, bottom - area->bodyTop);
     PlaceMainControl(moves, GetDlgItem(dialog, IDC_S_SEARCH), treeLeft, area->bodyTop, archivedRight - archivedWidth - gap - treeLeft,
                      budget->headerRow);
@@ -5046,6 +5315,16 @@ static int MeasureFitControls(HWND dialog, const DialogBase *base, UINT dpi, Fit
     return count;
 }
 
+/* The drop-down list shown beside `rc`, the place of a check box: it sits in
+ * the middle of that list's height. -1: none. */
+static int DropDownBeside(const FitControl *controls, int count, const RECT *rc)
+{
+    int i;
+    for (i = 0; i < count; i++)
+        if (controls[i].visible && controls[i].rc.top < rc->bottom && controls[i].rc.bottom > rc->top && IsDropDownList(controls[i].hwnd)) return i;
+    return -1;
+}
+
 /* The rows whose text grows: wrapped captions measured at their width in a
  * dialog `width` px wide (`sourceWidth` in the resource), merged with the
  * rows they share. Returns the row count. */
@@ -5054,6 +5333,7 @@ static int GrowRows(FitControl *controls, int count, int width, int sourceWidth,
     int i, j, rowCount = 0;
     for (i = 0; i < count; i++) {
         RECT rc = controls[i].rc;
+        int grow, list;
         if (!controls[i].visible) continue;
         if (controls[i].wrapped) {
             int textWidth, minimum, tallestFont;
@@ -5062,17 +5342,20 @@ static int GrowRows(FitControl *controls, int count, int width, int sourceWidth,
             controls[i].minimum = max(tallestFont, minimum);
             controls[i].grow = max(0, controls[i].minimum - (rc.bottom - rc.top));
         }
-        if (!controls[i].grow) continue;
+        grow = controls[i].grow;
+        if (grow && IsCheckBox(controls[i].hwnd) && (list = DropDownBeside(controls, count, &rc)) >= 0)
+            grow = max(0, controls[i].minimum - (controls[list].rc.bottom - controls[list].rc.top));
+        if (!grow) continue;
         for (j = 0; j < rowCount; j++) if (rc.top < rows[j].bottom && rc.bottom > rows[j].top) break;
         if (j == rowCount) {
             rows[j].top = rc.top;
             rows[j].bottom = rc.bottom;
-            rows[j].grow = controls[i].grow;
+            rows[j].grow = grow;
             rowCount++;
         } else {
             rows[j].top = min(rows[j].top, rc.top);
             rows[j].bottom = max(rows[j].bottom, rc.bottom);
-            rows[j].grow = max(rows[j].grow, controls[i].grow);
+            rows[j].grow = max(rows[j].grow, grow);
         }
     }
     return rowCount;
@@ -5099,12 +5382,27 @@ static int MoveWithRows(FitControl *controls, int count, const FitRow *rows, int
     return flexible;
 }
 
-/* The controls where the fit puts them; one already there is left alone. */
+/* `rc`, a check box's place, level with the drop-down list beside it when
+ * there is one: a drop-down list keeps a height of its own, so it is placed
+ * first. */
+static void LevelWithDropDown(HWND dialog, const FitControl *controls, int count, RECT *rc)
+{
+    const int list = DropDownBeside(controls, count, rc);
+    RECT box;
+    if (list < 0 || !GetWindowRect(controls[list].hwnd, &box)) return;
+    MapWindowPoints(NULL, dialog, (POINT *)&box, 2);
+    OffsetRect(rc, 0, (box.top + box.bottom - rc->top - rc->bottom) / 2);
+}
+
+/* The controls where the fit puts them, the check boxes last; one already
+ * there is left alone. */
 static void PlaceFitControls(HWND dialog, const FitControl *controls, int count)
 {
-    int i;
-    for (i = 0; i < count; i++) {
+    int i, checkBoxes;
+    for (checkBoxes = 0; checkBoxes < 2; checkBoxes++) for (i = 0; i < count; i++) {
         RECT rc = controls[i].rc, actual;
+        if (IsCheckBox(controls[i].hwnd) != checkBoxes) continue;
+        if (checkBoxes) LevelWithDropDown(dialog, controls, count, &rc);
         if (GetWindowRect(controls[i].hwnd, &actual)) {
             MapWindowPoints(NULL, dialog, (POINT *)&actual, 2);
             if (EqualRect(&actual, &rc)) continue;
@@ -5165,18 +5463,20 @@ void Theme_FitDialog(HWND dialog)
 
 /* ------------------------------------------------------------ theming */
 
-/* The frame the theme draws for `child` (FRAME_*): a drop-down list whole,
- * a one-line edit with its text centered, and in dark mode no frame around
- * a scrolling control made with one (`made`). */
+/* What the theme draws and follows of `child` (FRAME_*): a drop-down list
+ * whole, a header's title under the mouse, a one-line edit with its text
+ * centered, and the frame of a scrolling control made with one (`made`)
+ * unless a contrast theme draws it. */
 static DWORD_PTR ChildFrame(HWND child, INT_PTR made, BOOL scrolls)
 {
     DWORD_PTR frame = 0;
     if (IsDropDownList(child)) return FRAME_COMBO;
+    if (IsClass(child, WC_HEADERW)) return FRAME_HEADER;
     if (IsClass(child, WC_EDITW)) {
         frame = FRAME_EDIT;
         if (!(GetWindowLongW(child, GWL_STYLE) & ES_MULTILINE) && !IsClass(GetParent(child), WC_COMBOBOXW)) frame |= FRAME_CENTER;
     }
-    if (scrolls && g_dark && (made & (MADE_BORDER | MADE_EDGE))) frame |= FRAME_BARE;
+    if (scrolls && !g_highContrast && (made & (MADE_BORDER | MADE_EDGE))) frame |= FRAME_OURS;
     return frame;
 }
 

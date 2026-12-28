@@ -48,7 +48,6 @@
 #define FOLDER_ROW_LINE_TENTHS 19       /* a folder's row: 1.9 lines of text, at least a heading's line and the padding */
 #define BADGE_LINE_QUARTERS    3        /* a profile's badge in the details: three quarters of a line of text */
 #define FIRST_PART_PAD_THIRDS  5        /* the first profile's part below the details' line: five thirds of the padding */
-#define UNIX_EPOCH_FILETIME    116444736000000000ULL   /* 1970-01-01 in FILETIME units (100 ns from 1601) */
 
 /* Tree rows are measured in units (the tree's item height): a session is
  * SESSION_UNITS high, a folder FOLDER_UNITS, plus GAP_UNITS of room above it
@@ -114,6 +113,7 @@ typedef struct SessionLoader {
     ULONGLONG   readyTreeHash;          /* TreeContentHash of `ready` */
     WatchPlan   plan;                   /* what the snapshot being read asks to watch (the loader thread's) */
     WatchPlan   readyPlan;              /* what `ready` asks to watch */
+    BOOL        keepsRecent;            /* SessionsView_KeepRecent */
     BOOL        failed;
     BOOL        failureLogged;          /* the reads failing since the last one that worked are logged (the loader thread's) */
     int         loggedEntries, loggedRows, loggedGroups;   /* the last snapshot logged (the loader thread's) */
@@ -124,7 +124,7 @@ typedef struct SessionsView {
     HWND          parts;                /* in the details, each profile's part: what scrolls */
     HWND          treeArea;             /* the view the tree scrolls in */
     BOOL          shown, loaded, filling, showArchived;
-    BOOL          warmed, dirty, rendered, loading, loadFailed, accepting;
+    BOOL          warmed, dirty, rendered, loading, loadFailed, accepting, keepsRecent;
     int           actionDepth;
     ProfileList   profilesToRead;       /* the profiles as the manager last gave them, for the next read */
     SessionLoader *loader;
@@ -173,37 +173,9 @@ typedef struct SessionsView {
 static SessionsView g_view;
 static volatile LONG g_reloadMessagePending;   /* a WM_APP_SESSIONS is posted and no snapshot asked for since */
 
-static const int kControls[] = { IDC_S_PROFILES, IDC_S_SEARCH, IDC_S_ARCHIVED, IDC_S_TREE, IDC_S_DETAILS };
+static const int kControls[] = { IDC_S_PROFILES, IDC_S_CLEANUP, IDC_S_SEARCH, IDC_S_ARCHIVED, IDC_S_TREE, IDC_S_DETAILS };
 
 static void RequestLoad(BOOL restart);
-
-/* ------------------------------------------------------------- formatting */
-
-/* A time in milliseconds since 1970 as the user's short date and time;
- * FALSE for none. */
-static BOOL FormatWhen(ULONGLONG ms, WCHAR *date, size_t dateCch, WCHAR *time, size_t timeCch)
-{
-    ULARGE_INTEGER ticks;
-    FILETIME fileTime;
-    SYSTEMTIME utc, local;
-    date[0] = time[0] = 0;
-    if (!ms) return FALSE;
-    ticks.QuadPart = ms * 10000ULL + UNIX_EPOCH_FILETIME;
-    fileTime.dwLowDateTime = ticks.LowPart;
-    fileTime.dwHighDateTime = ticks.HighPart;
-    return FileTimeToSystemTime(&fileTime, &utc) && SystemTimeToTzSpecificLocalTime(NULL, &utc, &local) &&
-           GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &local, NULL, date, (int)dateCch, NULL) &&
-           GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &local, NULL, time, (int)timeCch);
-}
-
-static void FormatSize(ULONGLONG bytes, WCHAR *out, size_t cch)
-{
-    if (bytes >= 1024ULL * 1024ULL)
-        StringCchPrintfW(out, cch, TR(L"%lu.%lu MB"), (unsigned long)(bytes / (1024ULL * 1024ULL)),
-                         (unsigned long)((bytes % (1024ULL * 1024ULL)) * 10 / (1024ULL * 1024ULL)));
-    else
-        StringCchPrintfW(out, cch, TR(L"%lu KB"), (unsigned long)((bytes + 1023) / 1024));
-}
 
 /* ------------------------------------------------------------------ rows */
 
@@ -1142,18 +1114,9 @@ static int DrawNotes(HDC dc, int left, int right, int y)
     return y;
 }
 
-/* The profiles of `bits` by name: "Personal", "Personal and Work",
- * "Personal, Work and Test". */
 static void NamesOf(DWORD bits, WCHAR *out, size_t cch)
 {
-    int p, total = BitCount(bits), seen = 0;
-    out[0] = 0;
-    for (p = 0; p < g_view.set.profiles.count; p++) {
-        if (!(bits & (1u << p))) continue;
-        if (seen) StringCchCatW(out, cch, seen == total - 1 ? TR(L" and ") : TR(L", "));
-        StringCchCatW(out, cch, ProfileAt(p)->name);
-        seen++;
-    }
+    Profiles_Names(&g_view.set.profiles, bits, out, cch);
 }
 
 /* The place of an Actions box at the right end of `line`, in its middle: the
@@ -1366,11 +1329,11 @@ static void DrawDetails(const DRAWITEMSTRUCT *item)
         }
         y = line.bottom + g_view.pad / 2;
     }
-    if (FormatWhen(row->lastActivity, date, ARRAYSIZE(date), time, ARRAYSIZE(time))) {
+    if (Localize_When(row->lastActivity, date, ARRAYSIZE(date), time, ARRAYSIZE(time))) {
         StringCchPrintfW(text, ARRAYSIZE(text), L"%s  -  %s", date, time);
         y = Paragraph(dc, THEME_FONT_TEXT, muted, text, left, right, y, 1);
     }
-    if (row->transcript) FormatSize(row->transcriptBytes, text, ARRAYSIZE(text));
+    if (row->transcript) Localize_Size(row->transcriptBytes, text, ARRAYSIZE(text));
     else StringCchCopyW(text, ARRAYSIZE(text), TR(L"No conversation on disk"));
     y = Paragraph(dc, THEME_FONT_TEXT, muted, text, left, right, y, 1);
     if (BitCount(row->live) >= 2) {
@@ -1811,22 +1774,19 @@ static BOOL KeepEntry(int r, int p)
     return kept;
 }
 
-/* Its conversation, its entries and, for a session without a folder, its
- * working folder to the Recycle Bin. Whatever runs it is said before the
- * question; SessionEdit checks again before anything goes. */
-static BOOL DeleteSessionEverywhere(int r)
+/* The question before session `r` of `all` (SessionStore_LoadAll) goes to
+ * the Recycle Bin: its conversation, its entries and, for a session without
+ * a folder, its working folder. */
+static BOOL AskToDelete(const SessionSet *all, int r, const WCHAR *title)
 {
-    const SessionRow *row = &g_view.set.rows[r];
+    const SessionRow *row = &all->rows[r];
     const WCHAR *question;
-    WCHAR text[4096], names[NAMES_CCH], error[LONG_PATH_CCH + NOTE_CCH], working[MAX_PATH];
-    DWORD listing = ProfilesListing(row);
-    RemoveResult result;
-    BOOL several = BitCount(listing) > 1, folder;
-    if (!SessionEdit_CanDelete(&g_view.set, r, error, ARRAYSIZE(error))) {
-        Ui_Message(g_view.dlg, MB_ICONINFORMATION, L"%s", error);
-        return FALSE;
-    }
-    folder = SessionEdit_RemovesWorkingFolder(&g_view.set, r, working, ARRAYSIZE(working));
+    WCHAR text[4096], names[NAMES_CCH], working[MAX_PATH], more[NAMES_CCH + 256];
+    DWORD listing = ProfilesListing(row), open = 0;
+    BOOL several = BitCount(listing) > 1, folder = SessionEdit_RemovesWorkingFolder(all, r, working, ARRAYSIZE(working));
+    int p;
+    for (p = 0; p < all->profiles.count; p++)
+        if (all->profiles.items[p].running && row->entry[p] >= 0 && !all->entries[row->entry[p]].otherAccount) open |= 1u << p;
     NamesOf(listing, names, ARRAYSIZE(names));
     if (row->transcript && folder)
         question = several ? TR(L"Delete \x201C%s\x201D everywhere?\n\nIts conversation, its working folder and its entries in %s go to the Recycle Bin.")
@@ -1840,11 +1800,41 @@ static BOOL DeleteSessionEverywhere(int r)
     else
         question = several ? TR(L"Delete \x201C%s\x201D everywhere?\n\nIts entries in %s go to the Recycle Bin.")
                            : TR(L"Delete \x201C%s\x201D everywhere?\n\nIts entry in %s goes to the Recycle Bin.");
-    StringCchPrintfW(text, ARRAYSIZE(text), question, ShownTitle(row, ShownProfileIndex()), names);
-    if (!Ui_Ask(g_view.dlg, IDI_WARNING, text, TR(L"Delete"), TR(L"Cancel"), TRUE)) return FALSE;
-    result = SessionEdit_DeleteEverywhere(g_view.dlg, &g_view.set, r, error, ARRAYSIZE(error));
-    if (result == REMOVE_FAILED) Ui_Message(g_view.dlg, MB_ICONWARNING, TR(L"The session could not be deleted. %s"), error);
-    return result != REMOVE_CANCELLED;
+    StringCchPrintfW(text, ARRAYSIZE(text), question, title, names);
+    if (open) {
+        NamesOf(open, names, ARRAYSIZE(names));
+        StringCchPrintfW(more, ARRAYSIZE(more), TR(L"\n\nOpen now: %s. The list there changes once Claude closes."), names);
+        StringCchCatW(text, ARRAYSIZE(text), more);
+    }
+    return Ui_Ask(g_view.dlg, IDI_WARNING, text, TR(L"Delete"), TR(L"Cancel"), TRUE);
+}
+
+/* Read again first, with every account: what another account's session
+ * uses stays, and a session a Claude Code runs is not deleted. */
+static BOOL DeleteSessionEverywhere(int r)
+{
+    WCHAR title[SESSION_TITLE_CCH], reason[LONG_PATH_CCH + NOTE_CCH];
+    DeletionReport report;
+    RemoveResult result = REMOVE_CANCELLED;
+    SessionSet *all = (SessionSet *)HeapAlloc(GetProcessHeap(), 0, sizeof *all);
+    int row;
+    StringCchCopyW(title, ARRAYSIZE(title), ShownTitle(&g_view.set.rows[r], ShownProfileIndex()));
+    if (!all || !SessionStore_LoadAll(all, &g_view.profilesToRead, NULL)) {
+        if (all) HeapFree(GetProcessHeap(), 0, all);
+        Ui_Message(g_view.dlg, MB_ICONWARNING, TR(L"The conversations could not be read."));
+        return FALSE;
+    }
+    SessionStore_UpdateLive(all);
+    row = SessionStore_FindRow(all, g_view.set.rows[r].key);
+    if (row >= 0 && SessionEdit_IsInUse(all, row, reason, ARRAYSIZE(reason))) {
+        Ui_Message(g_view.dlg, MB_ICONINFORMATION, L"%s", reason);
+    } else if (row >= 0 && AskToDelete(all, row, title)) {
+        result = SessionEdit_Delete(g_view.dlg, all, &row, 1, &report);
+        if (result == REMOVE_FAILED) Ui_Message(g_view.dlg, MB_ICONWARNING, TR(L"The session could not be deleted. %s"), report.reason);
+    }
+    SessionStore_Free(all);
+    HeapFree(GetProcessHeap(), 0, all);
+    return row < 0 || result != REMOVE_CANCELLED;
 }
 
 /* `folder` shown in Explorer; the user told when it cannot be. */
@@ -1893,6 +1883,17 @@ static void RunAction(Action action, int p)
     }
     g_view.actionDepth--;
     if (changed) RequestLoad(TRUE);
+    TakeHeldSnapshot();
+}
+
+/* The clean-up window; what it deleted is read again at once. */
+static void CleanUp(void)
+{
+    BOOL deleted;
+    g_view.actionDepth++;
+    deleted = Cleanup_Run(g_view.dlg, &g_view.profilesToRead);
+    g_view.actionDepth--;
+    if (deleted) RequestLoad(TRUE);
     TakeHeldSnapshot();
 }
 
@@ -2316,6 +2317,7 @@ static DWORD WINAPI LoadProc(void *param)
     for (;;) {
         ProfileList profiles;
         SessionSet *fresh;
+        RecentBatch *recent;
         ULONG generation;
         ULONGLONG started;
         if (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;
@@ -2338,7 +2340,9 @@ static DWORD WINAPI LoadProc(void *param)
             }
         }
         LogSnapshot(loader, fresh, (DWORD)(GetTickCount64() - started));
+        recent = fresh && loader->keepsRecent ? Recent_Collect(fresh) : NULL;
         Publish(loader, generation, fresh, fresh ? TreeContentHash(fresh) : 0);
+        Recent_Write(recent);   /* once the window has the snapshot */
         /* While Claude Code runs, its transcript is written all the time: the
          * next read waits a little, unless a change of ours needs it now. */
         if (WaitForMultipleObjects(ARRAYSIZE(paced), paced, FALSE, READ_PACE_MS) == WAIT_OBJECT_0) break;
@@ -2367,6 +2371,7 @@ static BOOL StartLoader(void)
     }
     InitializeSRWLock(&loader->lock);
     loader->dlg = g_view.dlg;
+    loader->keepsRecent = g_view.keepsRecent;
     loader->loggedEntries = loader->loggedRows = loader->loggedGroups = -1;   /* the first snapshot is logged */
     loader->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     loader->request = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -2466,6 +2471,11 @@ void SessionsView_Warm(const ProfileList *profiles)
     if (g_view.warmed) return;
     g_view.warmed = TRUE;
     RequestLoad(FALSE);                /* the first snapshot starts the watcher, which asks for another once it watches */
+}
+
+void SessionsView_KeepRecent(void)
+{
+    g_view.keepsRecent = TRUE;
 }
 
 void SessionsView_Init(HWND dlg)
@@ -2680,6 +2690,9 @@ BOOL SessionsView_Command(WPARAM wp)
             RedrawDetails(FALSE);
         }
         return TRUE;
+    case IDC_S_CLEANUP:
+        if (HIWORD(wp) == BN_CLICKED && g_view.shown) CleanUp();
+        return TRUE;
     case IDC_S_PROFILES:
         if (HIWORD(wp) == LBN_SELCHANGE && g_view.shown) {
             LRESULT i = SendMessageW(g_view.profiles, LB_GETCURSEL, 0, 0);
@@ -2788,7 +2801,7 @@ BOOL SessionsView_Notify(const NMHDR *header, LRESULT *result)
             const SessionRow *row = &g_view.set.rows[tip->lParam];
             const WCHAR *title = ShownTitle(row, ShownProfileIndex());
             const WCHAR *noConversation = row->transcript ? L"" : TR(L"\nNo conversation on disk");
-            if (FormatWhen(row->lastActivity, date, ARRAYSIZE(date), time, ARRAYSIZE(time)))
+            if (Localize_When(row->lastActivity, date, ARRAYSIZE(date), time, ARRAYSIZE(time)))
                 StringCchPrintfW(tip->pszText, (size_t)tip->cchTextMax, TR(L"%s\nLast used %s %s%s"), title, date, time, noConversation);
             else
                 StringCchPrintfW(tip->pszText, (size_t)tip->cchTextMax, L"%s%s", title, noConversation);

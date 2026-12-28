@@ -1,7 +1,8 @@
 /*
- * New releases. When the manager opens, at most every CHECK_MINUTES, the tag
- * of the latest GitHub release is compared with this version; nothing else is
- * sent and nothing runs on a timer. Updating downloads that release's exe,
+ * New releases. When the manager opens, at most every CHECK_MINUTES, and when
+ * a profile opens, at most once a day (announce.c), the tag of the latest
+ * GitHub release is compared with this version; nothing else is sent and
+ * nothing runs on a timer. Updating downloads that release's exe,
  * holds it open so that nothing can change it, checks with Windows that it is
  * signed by APP_SIGNER and that it declares the release's version, newer than
  * this one, then runs it: it installs itself over this copy, as a manual
@@ -23,6 +24,7 @@
 #define REG_UPDATE          REG_ROOT L"\\" UPDATE_SUBKEY
 #define TAG_VALUE           L"LatestRelease"
 #define CHECK_TIME_VALUE    L"ReleaseCheckMinute"   /* counted from 1601 */
+#define TOLD_VALUE          L"ToldRelease"   /* the newer one the user was told of, by the manager or a notification */
 #define CHECK_MINUTES       (4 * 60)
 #define MAX_RELEASE_ANSWER  (256 * 1024)
 #define MIN_DOWNLOAD        (64 * 1024)
@@ -215,9 +217,9 @@ static void CacheCheckResult(const WCHAR *tag)
     RegCloseKey(root);
 }
 
-static DWORD WINAPI CheckThread(void *argument)
+/* Asks GitHub for the latest release, and keeps its answer. */
+static void AskLatest(void)
 {
-    UpdateJob *job = (UpdateJob *)argument;
     const char *value;
     size_t valueLength;
     DWORD size, error;
@@ -233,6 +235,12 @@ static DWORD WINAPI CheckThread(void *argument)
         HeapFree(GetProcessHeap(), 0, body);
     }
     CacheCheckResult(tag);
+}
+
+static DWORD WINAPI CheckThread(void *argument)
+{
+    UpdateJob *job = (UpdateJob *)argument;
+    AskLatest();
     PostMessageW(job->notify, job->message, 0, 0);
     HeapFree(GetProcessHeap(), 0, job);
     return 0;
@@ -266,15 +274,20 @@ static BOOL StartJob(LPTHREAD_START_ROUTINE routine, HWND notify, UINT message, 
     return TRUE;
 }
 
-/* Asks GitHub for the latest release unless it was asked CHECK_MINUTES ago or
- * less: counted in whole minutes, the time since the last request is then
- * never shorter, and a clock set back asks at once. `message` reaches
- * `notify` once Update_Available can tell. */
-void Update_Check(HWND notify, UINT message)
+/* GitHub was asked `minutes` ago or less: counted in whole minutes, the time
+ * since the last request is then never shorter, and a clock set back asks at
+ * once. */
+static BOOL AskedWithin(DWORD minutes)
 {
     DWORD checked;
-    if (Util_RegGetDword(HKEY_CURRENT_USER, REG_UPDATE, CHECK_TIME_VALUE, &checked) &&
-        MinutesSince1601() - checked <= CHECK_MINUTES) {
+    return Util_RegGetDword(HKEY_CURRENT_USER, REG_UPDATE, CHECK_TIME_VALUE, &checked) && MinutesSince1601() - checked <= minutes;
+}
+
+/* Asks GitHub for the latest release unless it was asked CHECK_MINUTES ago or
+ * less. `message` reaches `notify` once Update_Available can tell. */
+void Update_Check(HWND notify, UINT message)
+{
+    if (AskedWithin(CHECK_MINUTES)) {
         PostMessageW(notify, message, 0, 0);
         return;
     }
@@ -282,6 +295,12 @@ void Update_Check(HWND notify, UINT message)
         Util_Log(L"could not start the release check (error %lu)", GetLastError());
         PostMessageW(notify, message, 0, 0);
     }
+}
+
+/* The same on this thread, unless GitHub was asked within `minutes`. */
+void Update_CheckNow(DWORD minutes)
+{
+    if (!AskedWithin(minutes)) AskLatest();
 }
 
 /* The version of a newer release ("1.2.0"), or FALSE when this one is the latest. */
@@ -292,6 +311,22 @@ BOOL Update_Available(WCHAR *version, size_t cch)
     const WCHAR *number;
     return Util_RegGetString(HKEY_CURRENT_USER, REG_UPDATE, TAG_VALUE, tag, ARRAYSIZE(tag)) && ParseReleaseTag(tag, latest, &number) &&
            Core_CompareVersions(latest, kRunningVersion) > 0 && SUCCEEDED(StringCchCopyW(version, cch, number));
+}
+
+/* The version of a newer release the user has not been told of, told from
+ * here on: TRUE once for each. */
+BOOL Update_MarkTold(WCHAR *version, size_t cch)
+{
+    WCHAR told[TAG_CCH];
+    if (!Update_Available(version, cch) ||
+        (Util_RegGetString(HKEY_CURRENT_USER, REG_UPDATE, TOLD_VALUE, told, ARRAYSIZE(told)) && wcscmp(told, version) == 0))
+        return FALSE;
+    return Util_RegSetString(HKEY_CURRENT_USER, REG_UPDATE, TOLD_VALUE, version);
+}
+
+BOOL Update_WasTold(void)
+{
+    return Util_RegValueExists(HKEY_CURRENT_USER, REG_UPDATE, TOLD_VALUE);
 }
 
 /* The common name (CN) of a certificate's subject, or with

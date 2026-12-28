@@ -2,16 +2,20 @@
  * Sessions on private profiles, transcripts and Claude Code folders in a
  * temporary fixture: where a profile's sessions are stored and how they are
  * read (sessionstore.c); copies, changes waiting for a running profile,
- * removals and Delete session everywhere, with a stand-in for the Recycle
- * Bin (sessionedit.c); paths past MAX_PATH; reads cancelled or made at once;
- * the sessions view's background snapshots (sessions.c). Built and run by
- * build.cmd; exits non-zero when a check fails.
+ * removals, every conversation of the PC, their sizes and the deletion of
+ * several at once, with a stand-in for the Recycle Bin (sessionedit.c); paths past MAX_PATH; reads cancelled or made at once;
+ * the sessions view's background snapshots (sessions.c); the latest sessions
+ * in a profile's taskbar menu, with a stand-in for Windows' list (recent.c).
+ * Built and run by build.cmd; exits non-zero when a check fails.
  */
 #include "../src/app.h"
 #include "../src/resource.h"
 #include <commctrl.h>
 #include <objbase.h>
+#include <propkey.h>
+#include <propsys.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
@@ -269,7 +273,7 @@ static void StopFakeClaude(HWND window)
 
 /* -------------------------------------------- sessionedit.c, in the fixture */
 
-#define RECYCLED_MAX 16
+#define RECYCLED_MAX 64
 
 /* What the Recycle Bin is asked to take: never the real one. Every path must
  * be in the fixture; those taken (`result` REMOVE_DONE) are deleted, as the
@@ -351,18 +355,284 @@ static int FixtureFileOperation(LPSHFILEOPSTRUCTW operation)
 #define SessionEdit_Forget               TestedSessionEdit_Forget
 #define SessionEdit_ApplyPending         TestedSessionEdit_ApplyPending
 #define SessionEdit_ApplyPendingAfterRun TestedSessionEdit_ApplyPendingAfterRun
-#define SessionEdit_ApplyPendingFor      TestedSessionEdit_ApplyPendingFor
 #define SessionEdit_CopyConversation     TestedSessionEdit_CopyConversation
 #define SessionEdit_RemoveCopy           TestedSessionEdit_RemoveCopy
-#define SessionEdit_CanDelete            TestedSessionEdit_CanDelete
+#define SessionEdit_IsInUse              TestedSessionEdit_IsInUse
 #define SessionEdit_RemovesWorkingFolder TestedSessionEdit_RemovesWorkingFolder
-#define SessionEdit_ListFiles            TestedSessionEdit_ListFiles
-#define SessionEdit_DeleteEverywhere     TestedSessionEdit_DeleteEverywhere
+#define SessionEdit_Delete               TestedSessionEdit_Delete
+#define SessionEdit_Measure              TestedSessionEdit_Measure
 #define Util_Recycle                     FixtureRecycle
 #define SHFileOperationW                 FixtureFileOperation
 #include "../src/sessionedit.c"
 #undef Util_Recycle
 #undef SHFileOperationW
+
+/* -------------------------------------------------- recent.c, in the fixture */
+
+#define RECENT_FIXTURE_ROOT L"Software\\ClaudeProfiles.RecentFixture"   /* in place of REG_ROOT */
+#define RECENT_FIXTURE_ICON L"C:\\Fixture\\profile.ico"
+#define FAST_WAIT_FACTOR    40   /* a follower's waits take so much less */
+
+typedef struct MenuItem {
+    WCHAR title[SESSION_TITLE_CCH], args[MAX_PATH], tip[MAX_PATH], icon[MAX_PATH], exe[MAX_PATH];
+} MenuItem;
+
+/* Windows' lists: never the real ones. `item` is what the last list taken shows. */
+static struct {
+    SRWLOCK       lock;                 /* a follower writes from its thread */
+    UINT          slots;
+    HRESULT       appendAnswer;
+    IObjectArray *takenOff;             /* what the user took off, until a list is taken */
+    int           begun, committed, aborted, deleted;
+    WCHAR         aumid[AUMID_CCH], deletedAumid[AUMID_CCH], category[64];
+    int           appended, count;
+    MenuItem      append[RECENT_SESSIONS + 1], item[RECENT_SESSIONS + 1];
+} g_menu = { SRWLOCK_INIT };
+
+static ProfileList g_recentProfiles;    /* the profiles there are */
+
+static HRESULT STDMETHODCALLTYPE MenuQueryInterface(ICustomDestinationList *self, REFIID riid, void **out)
+{
+    (void)riid;
+    *out = self;
+    return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE MenuAddRef(ICustomDestinationList *self) { (void)self; return 2; }
+static ULONG STDMETHODCALLTYPE MenuRelease(ICustomDestinationList *self) { (void)self; return 1; }
+
+static HRESULT STDMETHODCALLTYPE MenuSetAppID(ICustomDestinationList *self, LPCWSTR aumid)
+{
+    (void)self;
+    return StringCchCopyW(g_menu.aumid, ARRAYSIZE(g_menu.aumid), aumid);
+}
+
+static HRESULT STDMETHODCALLTYPE MenuBeginList(ICustomDestinationList *self, UINT *slots, REFIID riid, void **removed)
+{
+    (void)self;
+    AcquireSRWLockExclusive(&g_menu.lock);
+    g_menu.begun++;
+    g_menu.appended = 0;
+    ReleaseSRWLockExclusive(&g_menu.lock);
+    *slots = g_menu.slots;
+    if (g_menu.takenOff) return IObjectArray_QueryInterface(g_menu.takenOff, riid, removed);
+    *removed = NULL;
+    return S_OK;
+}
+
+static BOOL ReadMenuItem(IShellLinkW *link, MenuItem *item)
+{
+    IPropertyStore *store = NULL;
+    PROPVARIANT title;
+    int index = -1;
+    BOOL read = FALSE;
+    PropVariantInit(&title);
+    if (SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPropertyStore, (void **)&store)) &&
+        SUCCEEDED(IPropertyStore_GetValue(store, &PKEY_Title, &title)) && title.vt == VT_LPWSTR)
+        read = SUCCEEDED(StringCchCopyW(item->title, ARRAYSIZE(item->title), title.pwszVal));
+    PropVariantClear(&title);
+    if (store) IPropertyStore_Release(store);
+    return read && SUCCEEDED(IShellLinkW_GetArguments(link, item->args, ARRAYSIZE(item->args))) &&
+           SUCCEEDED(IShellLinkW_GetDescription(link, item->tip, ARRAYSIZE(item->tip))) &&
+           SUCCEEDED(IShellLinkW_GetIconLocation(link, item->icon, ARRAYSIZE(item->icon), &index)) && index == 0 &&
+           SUCCEEDED(IShellLinkW_GetPath(link, item->exe, ARRAYSIZE(item->exe), NULL, SLGP_RAWPATH));
+}
+
+/* As Windows does, a list that brings back what the user took off is refused. */
+static HRESULT STDMETHODCALLTYPE MenuAppendCategory(ICustomDestinationList *self, LPCWSTR category, IObjectArray *items)
+{
+    UINT count = 0, i;
+    (void)self;
+    if (FAILED(g_menu.appendAnswer)) return g_menu.appendAnswer;
+    if (FAILED(IObjectArray_GetCount(items, &count)) || !count || count > ARRAYSIZE(g_menu.append)) return E_INVALIDARG;
+    StringCchCopyW(g_menu.category, ARRAYSIZE(g_menu.category), category);
+    for (i = 0; i < count; i++) {
+        IShellLinkW *link = NULL;
+        BOOL read = SUCCEEDED(IObjectArray_GetAt(items, i, &IID_IShellLinkW, (void **)&link)) && ReadMenuItem(link, &g_menu.append[i]);
+        UINT off = 0, t;
+        if (link) IShellLinkW_Release(link);
+        if (!read) return E_FAIL;
+        if (g_menu.takenOff) IObjectArray_GetCount(g_menu.takenOff, &off);
+        for (t = 0; t < off; t++) {
+            MenuItem taken;
+            BOOL same = SUCCEEDED(IObjectArray_GetAt(g_menu.takenOff, t, &IID_IShellLinkW, (void **)&link)) && ReadMenuItem(link, &taken) &&
+                        wcscmp(taken.args, g_menu.append[i].args) == 0;
+            IShellLinkW_Release(link);
+            if (same) return E_INVALIDARG;
+        }
+    }
+    g_menu.appended = (int)count;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE MenuAppendKnownCategory(ICustomDestinationList *self, KNOWNDESTCATEGORY category)
+{
+    (void)self; (void)category;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE MenuAddUserTasks(ICustomDestinationList *self, IObjectArray *items)
+{
+    (void)self; (void)items;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE MenuCommitList(ICustomDestinationList *self)
+{
+    (void)self;
+    AcquireSRWLockExclusive(&g_menu.lock);
+    CopyMemory(g_menu.item, g_menu.append, sizeof g_menu.item);
+    g_menu.count = g_menu.appended;
+    g_menu.committed++;
+    ReleaseSRWLockExclusive(&g_menu.lock);
+    if (g_menu.takenOff) IObjectArray_Release(g_menu.takenOff);
+    g_menu.takenOff = NULL;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE MenuGetRemoved(ICustomDestinationList *self, REFIID riid, void **removed)
+{
+    (void)self; (void)riid;
+    *removed = NULL;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE MenuDeleteList(ICustomDestinationList *self, LPCWSTR aumid)
+{
+    (void)self;
+    AcquireSRWLockExclusive(&g_menu.lock);
+    g_menu.count = 0;
+    g_menu.deleted++;
+    ReleaseSRWLockExclusive(&g_menu.lock);
+    return StringCchCopyW(g_menu.deletedAumid, ARRAYSIZE(g_menu.deletedAumid), aumid);
+}
+
+static HRESULT STDMETHODCALLTYPE MenuAbortList(ICustomDestinationList *self)
+{
+    (void)self;
+    g_menu.aborted++;
+    return S_OK;
+}
+
+static ICustomDestinationListVtbl g_menuVtbl = {
+    MenuQueryInterface, MenuAddRef, MenuRelease, MenuSetAppID, MenuBeginList, MenuAppendCategory, MenuAppendKnownCategory,
+    MenuAddUserTasks, MenuCommitList, MenuGetRemoved, MenuDeleteList, MenuAbortList
+};
+static ICustomDestinationList g_menuList = { &g_menuVtbl };
+
+static HRESULT FixtureMenuInstance(REFCLSID classId, LPUNKNOWN outer, DWORD context, REFIID riid, LPVOID *out)
+{
+    if (!IsEqualCLSID(classId, &CLSID_DestinationList)) return CoCreateInstance(classId, outer, context, riid, out);
+    *out = &g_menuList;
+    return S_OK;
+}
+
+static HANDLE FixtureMenuMutex(LPSECURITY_ATTRIBUTES security, BOOL owned, LPCWSTR name)
+{
+    (void)name;
+    return CreateMutexW(security, owned, NULL);
+}
+
+static DWORD FixtureFastWait(DWORD count, const HANDLE *handles, BOOL all, DWORD milliseconds)
+{
+    return WaitForMultipleObjects(count, handles, all, milliseconds == INFINITE ? INFINITE : milliseconds / FAST_WAIT_FACTOR);
+}
+
+static void FixtureRecentProfiles(ProfileList *list, const ClaudePackage *package)
+{
+    (void)package;
+    *list = g_recentProfiles;
+}
+
+static BOOL FixtureRecentPackage(ClaudePackage *package)
+{
+    ZeroMemory(package, sizeof *package);
+    return FALSE;
+}
+
+static BOOL FixtureRecentIcon(const ClaudePackage *package, const Profile *profile, WCHAR *out, size_t cch)
+{
+    (void)package; (void)profile;
+    return SUCCEEDED(StringCchCopyW(out, cch, RECENT_FIXTURE_ICON));
+}
+
+static void FixtureKeepLanguage(void) { }
+
+#pragma push_macro("REG_ROOT")
+#undef REG_ROOT
+#define REG_ROOT               RECENT_FIXTURE_ROOT
+#define CoCreateInstance       FixtureMenuInstance
+#define CreateMutexW           FixtureMenuMutex
+#define WaitForMultipleObjects FixtureFastWait
+#define Profiles_Load          FixtureRecentProfiles
+#define Claude_FindPackage     FixtureRecentPackage
+#define Icons_Ensure           FixtureRecentIcon
+#define Util_InstallExe        Util_SelfExe
+#define Localize_Init          FixtureKeepLanguage
+#define EntryOf                RecentEntryOf
+#define Recent_Collect         TestedRecent_Collect
+#define Recent_Write           TestedRecent_Write
+#define Recent_Follow          TestedRecent_Follow
+#define Recent_StopFollowing   TestedRecent_StopFollowing
+#define Recent_Renew           TestedRecent_Renew
+#define Recent_Forget          TestedRecent_Forget
+void TestedRecent_StopFollowing(void);   /* called before its definition */
+#include "../src/recent.c"
+#undef CoCreateInstance
+#undef CreateMutexW
+#undef WaitForMultipleObjects
+#undef Profiles_Load
+#undef Claude_FindPackage
+#undef Icons_Ensure
+#undef Util_InstallExe
+#undef Localize_Init
+#pragma pop_macro("REG_ROOT")
+#undef EntryOf
+
+/* ------------------------------------------------ settings.c, in the fixture */
+
+#define SETTINGS_FIXTURE_KEY L"Software\\ClaudeProfiles.SettingsFixture"   /* in place of REG_PROFILES */
+
+#pragma push_macro("REG_PROFILES")
+#undef REG_PROFILES
+#define REG_PROFILES          SETTINGS_FIXTURE_KEY
+#define Profiles_Load         FixtureRecentProfiles
+#define ProfileKey            SettingsProfileKey
+#define Settings_Copy         TestedSettings_Copy
+#define Settings_ApplyWaiting TestedSettings_ApplyWaiting
+#include "../src/settings.c"
+#undef Profiles_Load
+#pragma pop_macro("REG_PROFILES")
+
+/* ------------------------------------------------- cleanup.c, in the fixture */
+
+static WCHAR g_cleanupAsked[2048], g_cleanupTold[2048];   /* what the window asked and said last */
+static BOOL g_cleanupAnswer;
+
+static BOOL FixtureCleanupAsk(HWND owner, LPCWSTR icon, const WCHAR *text, const WCHAR *ok, const WCHAR *cancel, BOOL defaultCancel)
+{
+    (void)owner; (void)icon; (void)ok; (void)cancel; (void)defaultCancel;
+    StringCchCopyW(g_cleanupAsked, ARRAYSIZE(g_cleanupAsked), text);
+    return g_cleanupAnswer;
+}
+
+static int FixtureCleanupTell(HWND owner, UINT flags, const WCHAR *format, ...)
+{
+    va_list arguments;
+    (void)owner; (void)flags;
+    va_start(arguments, format);
+    StringCchVPrintfW(g_cleanupTold, ARRAYSIZE(g_cleanupTold), format, arguments);
+    va_end(arguments);
+    return IDOK;
+}
+
+#define Ui_Ask      FixtureCleanupAsk
+#define Ui_Message  FixtureCleanupTell
+#define Cleanup_Run TestedCleanup_Run
+#include "../src/cleanup.c"
+#undef Ui_Ask
+#undef Ui_Message
+#undef Cleanup_Run
 
 /* ------------------------------------------------------------------ fixtures */
 
@@ -417,6 +687,24 @@ static BOOL CodeDir(const WCHAR *projects, WCHAR *out, size_t cch)
     if (FAILED(StringCchCopyW(out, cch, projects)) || (slash = wcsrchr(out, L'\\')) == NULL) return FALSE;
     *slash = 0;
     return TRUE;
+}
+
+/* An entry of session `id` last used at `lastActivity`, with `extra` JSON members. */
+static BOOL WriteUsedEntry(const WCHAR *entries, const WCHAR *id, const WCHAR *cwd, const char *title, ULONGLONG lastActivity, const char *extra)
+{
+    WCHAR file[LONG_PATH_CCH];
+    char quoted[MAX_PATH * 6 + 4], json[8192];
+    return Core_JsonQuote(cwd, quoted, sizeof quoted) &&
+           SUCCEEDED(StringCchPrintfA(json, sizeof json, "{\"sessionId\":\"local_%ls\",\"cliSessionId\":\"%ls\",\"cwd\":%s,"
+                                                         "\"title\":\"%s\",\"lastActivityAt\":%I64u%s}", id, id, quoted, title, lastActivity, extra)) &&
+           EntryPath(entries, id, file, ARRAYSIZE(file)) && Save(file, json);
+}
+
+/* A transcript for session `id`, in a project folder of the fixture. */
+static BOOL WriteTranscript(const WCHAR *projects, const WCHAR *id)
+{
+    WCHAR file[LONG_PATH_CCH];
+    return SUCCEEDED(StringCchPrintfW(file, ARRAYSIZE(file), L"%s\\fixture\\%s.jsonl", projects, id)) && Save(file, "{\"type\":\"user\"}\n");
 }
 
 /* A session's entry, and its transcript as Claude Code writes it: one line
@@ -587,6 +875,32 @@ static BOOL FindCopiedTranscript(const WCHAR *projects, const WCHAR *id, WCHAR *
 }
 
 /* Whether the paths of a deletion list hold `path`. */
+/* What deleting the session at `row` moves while the profiles of `running`
+ * run (a heap array the caller frees). */
+static BOOL ListForDeletion(const SessionSet *set, int row, DWORD running, WCHAR (**paths)[LONG_PATH_CCH], int *count)
+{
+    Removal removal;
+    PathList list;
+    ListFailure failure;
+    BOOL listed;
+    ZeroMemory(&list, sizeof list);
+    removal.set = set;
+    removal.going = NULL;
+    removal.running = running;
+    listed = ListSession(&removal, row, &list, &failure);
+    *paths = list.items;
+    *count = list.count;
+    return listed;
+}
+
+static RemoveResult DeleteOne(SessionSet *set, int row, WCHAR *error, size_t cch)
+{
+    DeletionReport report;
+    RemoveResult result = SessionEdit_Delete(NULL, set, &row, 1, &report);
+    StringCchCopyW(error, cch, report.reason);
+    return result;
+}
+
 static BOOL Listed(WCHAR (*paths)[LONG_PATH_CCH], int count, const WCHAR *path)
 {
     int i;
@@ -921,6 +1235,62 @@ static void TestCopyRemoval(const ProfileList *profiles, const WCHAR *projects)
     SessionStore_Free(&set);
 }
 
+/* Whether the settings file `path` holds `text`, as it is written. */
+static BOOL Holds(const WCHAR *path, const char *text)
+{
+    DWORD length;
+    char *json = Util_ReadFile(path, 65536, FALSE, &length);
+    BOOL holds = json && strstr(json, text) != NULL;
+    if (json) HeapFree(GetProcessHeap(), 0, json);
+    return holds;
+}
+
+/* The settings another profile gives to one that has its own. */
+static void TestSettingsMerge(const Profile *stock)
+{
+    static const char ownDesktop[] = "{\r\n  \"mcpServers\": {\r\n    \"mine\": { \"command\": \"mine\" }, \"fixture\": { \"command\": \"own\" }\r\n  },\r\n"
+                                     "  \"preferences\": { \"quietHours\": 3, \"menuBarEnabled\": true }\r\n}\r\n";
+    static const char ownApp[] = "{\"lastKnownAccountUuid\":\"mine\",\"locale\":\"fr-FR\",\"token\":\"kept\"}";
+    Profile target;
+    WCHAR config[MAX_PATH], desktop[MAX_PATH], entries[MAX_PATH], key[MAX_PATH], value[64];
+    HWND window;
+    BOOL ready = PrepareProfile(&target, L"Merged", L"settings\\Merged", L"mine", L"organization", entries, ARRAYSIZE(entries)) &&
+                 Join(target.storageDir, L"config.json", config, ARRAYSIZE(config)) && Save(config, ownApp) &&
+                 Join(target.storageDir, L"claude_desktop_config.json", desktop, ARRAYSIZE(desktop)) && Save(desktop, ownDesktop) &&
+                 SettingsProfileKey(&target, key, ARRAYSIZE(key));
+    Check("settings: a profile with its own is ready", ready);
+    if (!ready) return;
+    ZeroMemory(&g_recentProfiles, sizeof g_recentProfiles);
+    g_recentProfiles.count = 1;
+    g_recentProfiles.items[0] = *stock;
+
+    window = StartFakeClaude(&target);
+    Check("settings: a profile that runs takes them later", window && Settings_Copy(stock, &target) == SETTINGS_WAIT &&
+          Util_RegGetString(HKEY_CURRENT_USER, key, VALUE_WAITING, value, ARRAYSIZE(value)) && Core_EqualsI(value, stock->folder));
+    Settings_ApplyWaiting(&target);
+    Check("settings: nothing is written under it", Holds(config, ownApp) && Holds(desktop, ownDesktop) && Util_RegValueExists(HKEY_CURRENT_USER, key, VALUE_WAITING));
+    StopFakeClaude(window);
+    Settings_ApplyWaiting(&target);
+    Check("settings: once it has closed, they are taken", !Util_RegValueExists(HKEY_CURRENT_USER, key, VALUE_WAITING) &&
+          ReadString(config, "locale", value, ARRAYSIZE(value)) && wcscmp(value, L"en-US") == 0 && ReadString(config, "userThemeMode", value, ARRAYSIZE(value)) &&
+          wcscmp(value, L"dark") == 0 && ReadTrue(desktop, "isHardwareAccelerationDisabled"));
+    Check("settings: its account and the rest of its files stay", Holds(config, "\"lastKnownAccountUuid\":\"mine\"") && Holds(config, "\"token\":\"kept\"") &&
+          !Holds(config, "must-not-copy") && !Holds(desktop, "must-not-copy") && Holds(desktop, "\"quietHours\": 3"));
+    Check("settings: its own MCP servers stay, one of the same name too", Holds(desktop, "\"mine\": { \"command\": \"mine\" }") && Holds(desktop, "\"fixture\": { \"command\": \"own\" }") &&
+          !Holds(desktop, "fixture-command"));
+    Check("settings: a preference inside another member is replaced there", Holds(desktop, "\"menuBarEnabled\": false"));
+    Check("settings: a server it does not have is added", Save(desktop, "{\"mcpServers\":{\"mine\":{}}}") && Settings_Copy(stock, &target) == SETTINGS_COPIED &&
+          Holds(desktop, "\"mine\":{},\"fixture\":{\"command\":\"fixture-command\"}"));
+    Check("settings: a file that is no JSON object is left as it is, and said", Save(desktop, "not JSON") && Settings_Copy(stock, &target) == SETTINGS_FAILED &&
+          Holds(desktop, "not JSON"));
+    Check("settings: a file emptied starts again", Save(desktop, "") && Settings_Copy(stock, &target) == SETTINGS_COPIED && HasMember(desktop, "mcpServers"));
+    /* What waits for a profile whose source is gone. */
+    g_recentProfiles.count = 0;
+    Check("settings: a copy waiting from a profile that is gone is dropped", Util_RegSetString(HKEY_CURRENT_USER, key, VALUE_WAITING, L"Claude-Gone") &&
+          (Settings_ApplyWaiting(&target), !Util_RegValueExists(HKEY_CURRENT_USER, key, VALUE_WAITING)));
+    Util_RegDeleteTree(HKEY_CURRENT_USER, SETTINGS_FIXTURE_KEY);
+}
+
 static void TestSettings(const Profile *stock, const WCHAR *local)
 {
     Profile target;
@@ -932,7 +1302,7 @@ static void TestSettings(const Profile *stock, const WCHAR *local)
                  Join(target.storageDir, L"claude_desktop_config.json", desktop, ARRAYSIZE(desktop));
     Check("settings: fixture ready", ready);
     if (!ready) return;
-    Profiles_CopySettings(stock, &target);
+    Check("settings: a new profile takes them at once", Settings_Copy(stock, &target) == SETTINGS_COPIED);
     Check("settings: app settings copied from virtual storage", ReadString(config, "locale", value, ARRAYSIZE(value)) && wcscmp(value, L"en-US") == 0);
     Check("settings: theme copied", ReadString(config, "userThemeMode", value, ARRAYSIZE(value)) && wcscmp(value, L"dark") == 0);
     Check("settings: account omitted", !HasMember(config, "lastKnownAccountUuid"));
@@ -945,6 +1315,7 @@ static void TestSettings(const Profile *stock, const WCHAR *local)
     Check("settings: only allowed preference copied", json && strstr(json, "menuBarEnabled") && !strstr(json, "privateValue"));
     if (json) HeapFree(GetProcessHeap(), 0, json);
     Check("settings: source logical directory stays absent", !Util_DirExists(stock->dataDir));
+    TestSettingsMerge(stock);
 }
 
 static BOOL SetModified(const WCHAR *path, ULONGLONG ticks)
@@ -1249,7 +1620,7 @@ static void TestEntryDetails(void)
     ProfileList profiles;
     SessionSet set, shown;
     PendingEdit edit, keep[3];
-    WCHAR entries[MAX_PATH], name[MAX_PATH], older[MAX_PATH], newer[MAX_PATH], pending[MAX_PATH], error[512];
+    WCHAR entries[MAX_PATH], name[MAX_PATH], older[MAX_PATH], newer[MAX_PATH], pending[MAX_PATH];
     WCHAR (*paths)[LONG_PATH_CCH] = NULL;
     HWND window;
     char json[2048], titleText[301];
@@ -1285,12 +1656,10 @@ static void TestEntryDetails(void)
           head >= 0 && set.entries[head].duplicate >= 0 && wcscmp(set.entries[set.entries[head].duplicate].title, L"Older") == 0 &&
           set.entries[set.entries[head].duplicate].duplicate < 0);
     Check("a session listed twice lists both entries for deletion",
-          row >= 0 && SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) &&
+          row >= 0 && ListForDeletion(&set, row, 0, &paths, &count) &&
           Listed(paths, count, older) && Listed(paths, count, newer));
     if (paths) HeapFree(GetProcessHeap(), 0, paths);
     paths = NULL;
-    Check("a row that is not there lists nothing, with a reason",
-          !SessionEdit_ListFiles(&set, -1, &paths, &count, error, ARRAYSIZE(error)) && !paths && count == 0 && error[0]);
     if (head >= 0 && SessionStore_PendingPath(&profiles.items[0], pending, ARRAYSIZE(pending))) {
         Profile *profile = &profiles.items[0];
         ZeroMemory(&edit, sizeof edit);
@@ -1486,19 +1855,22 @@ static void TestPendingChanges(void)
     if (Util_FileExists(pending)) DeleteFileW(pending);
     SessionStore_Free(&set);
 
-    /* The queue takes SESSION_PENDING_MAX changes, and refuses the next one. */
+    /* The queue takes SESSION_PENDING_MAX changes, several at once or one by one, and refuses the next one. */
     ready = SetProfile(&full, L"Full", L"full-profile", FALSE) && SessionStore_PendingPath(&full, pending, ARRAYSIZE(pending));
-    accepted = TRUE;
-    for (i = 0; ready && accepted && i < SESSION_PENDING_MAX; i++) {
-        ZeroMemory(&edit, sizeof edit);
-        edit.op = PENDING_STAR;
-        StringCchPrintfW(edit.key, ARRAYSIZE(edit.key), L"%08lx-9999-4999-8999-999999999999", (DWORD)i);
-        StringCchCopyW(edit.value, ARRAYSIZE(edit.value), L"1");
-        accepted = SessionEdit_Change(NULL, &full, NULL, &edit, &waiting, NULL, 0) && waiting;
+    ZeroMemory(edits, sizeof edits);
+    for (i = 0; i < SESSION_PENDING_MAX; i++) {
+        edits[i].op = PENDING_STAR;
+        StringCchPrintfW(edits[i].key, ARRAYSIZE(edits[i].key), L"%08lx-9999-4999-8999-999999999999", (DWORD)i);
+        StringCchCopyW(edits[i].value, ARRAYSIZE(edits[i].value), L"1");
     }
-    Check("the queue takes its limit of changes", ready && accepted && SessionStore_LoadPending(&full, edits, ARRAYSIZE(edits)) == SESSION_PENDING_MAX);
+    edit = edits[SESSION_PENDING_MAX - 1];
+    accepted = ready && RewritePendingLocked(&full, edits, SESSION_PENDING_MAX - 1, NULL, 0, FALSE) &&
+               SessionEdit_Change(NULL, &full, NULL, &edit, &waiting, NULL, 0) && waiting;
+    Check("the queue takes its limit of changes", accepted && SessionStore_LoadPending(&full, edits, ARRAYSIZE(edits)) == SESSION_PENDING_MAX);
     StringCchCopyW(edit.key, ARRAYSIZE(edit.key), g_unlistedId);
     Check("a change past the limit is refused, the queue kept", !SessionEdit_Change(NULL, &full, NULL, &edit, &waiting, NULL, 0) && !waiting &&
+          SessionStore_LoadPending(&full, edits, ARRAYSIZE(edits)) == SESSION_PENDING_MAX);
+    Check("changes that replace waiting ones are taken all the same", RewritePendingLocked(&full, edits, SESSION_PENDING_MAX, NULL, 0, FALSE) &&
           SessionStore_LoadPending(&full, edits, ARRAYSIZE(edits)) == SESSION_PENDING_MAX);
     DeleteFileW(pending);
 }
@@ -1570,7 +1942,7 @@ static void TestDeletionList(const ProfileList *profiles, const WCHAR *projects)
     row = FindRow(&set, g_projectId);
     Check("deletion collection finds conversation", row >= 0);
     if (row >= 0) {
-        Check("deletion collection completes", SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)));
+        Check("deletion collection completes", ListForDeletion(&set, row, 0, &paths, &count));
         Check("deletion collection retains every path beyond its initial capacity", count == COPIES * 2 + 2);
         for (copy = 0; copy < count; copy++)
             if (!Core_PathUnder(paths[copy], g_root) || (!FileThere(paths[copy]) && !DirThere(paths[copy]))) intact = FALSE;
@@ -1587,14 +1959,14 @@ static void TestDeletionList(const ProfileList *profiles, const WCHAR *projects)
             Check("long project directory fixture created", ready);
             if (ready) {
                 Check("an unrelated long project folder does not stop deletion",
-                      SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == COPIES * 2 + 2 && !error[0]);
+                      ListForDeletion(&set, row, 0, &paths, &count) && count == COPIES * 2 + 2 && !error[0]);
                 if (paths) HeapFree(GetProcessHeap(), 0, paths);
                 paths = NULL;
                 ready = SUCCEEDED(StringCchPrintfW(transcript, ARRAYSIZE(transcript), L"%s\\%s.jsonl", longDir, g_projectId)) &&
                         wcslen(transcript) >= MAX_PATH && Save(transcript, "{}\n");
                 Check("a transcript past MAX_PATH fixture", ready);
                 Check("a transcript past MAX_PATH is listed for deletion",
-                      ready && SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == COPIES * 2 + 3 &&
+                      ready && ListForDeletion(&set, row, 0, &paths, &count) && count == COPIES * 2 + 3 &&
                       Listed(paths, count, transcript));
                 if (paths) HeapFree(GetProcessHeap(), 0, paths);
                 paths = NULL;
@@ -1613,7 +1985,7 @@ static void TestOtherTranscripts(const WCHAR *projects)
 {
     ProfileList profiles;
     SessionSet set;
-    WCHAR entries[MAX_PATH], code[MAX_PATH], path[LONG_PATH_CCH], error[1024], entry[MAX_PATH];
+    WCHAR entries[MAX_PATH], code[MAX_PATH], path[LONG_PATH_CCH], entry[MAX_PATH];
     WCHAR (*paths)[LONG_PATH_CCH] = NULL;
     char extra[512];
     int row, count = 0;
@@ -1647,7 +2019,7 @@ static void TestOtherTranscripts(const WCHAR *projects)
     row = FindRow(&set, g_lineageId);
     Check("a conversation's size counts its other transcripts, not another session's", row >= 0 && set.rows[row].transcriptBytes == 82);
     Check("a session's other transcripts list for deletion with what Claude Code keeps for them",
-          row >= 0 && SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == 10 && Listed(paths, count, entry));
+          row >= 0 && ListForDeletion(&set, row, 0, &paths, &count) && count == 10 && Listed(paths, count, entry));
     if (paths) {
         const WCHAR *const expected[] = { L"lineage\\aaaaaaaa-0000-4000-8000-000000000001.jsonl",
                                           L"lineage\\aaaaaaaa-0000-4000-8000-000000000002.jsonl",
@@ -1675,7 +2047,7 @@ static void TestOtherTranscripts(const WCHAR *projects)
     Check("a transcript filed twice is the larger one",
           row >= 0 && set.rows[row].transcriptBytes == 50 && Core_EndsWithI(set.rows[row].transcriptPath, L"\\dup-large\\aaaaaaaa-0000-4000-8000-000000000005.jsonl"));
     Check("both copies of a transcript filed twice are listed for deletion",
-          row >= 0 && SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == 3);
+          row >= 0 && ListForDeletion(&set, row, 0, &paths, &count) && count == 3);
     if (paths) HeapFree(GetProcessHeap(), 0, paths);
     SessionStore_Free(&set);
 }
@@ -1752,7 +2124,7 @@ static void TestLongPaths(const WCHAR *projects)
      * shorter than MAX_PATH, an entry in it (48 more) is not. */
     size_t storageLength = MAX_PATH - 115, padding = storageLength > wcslen(g_root) + 1 ? storageLength - wcslen(g_root) - 1 : 0;
     int row, count = 0, i, calls;
-    BOOL ready, waiting, outside, loaded;
+    BOOL ready, waiting, loaded;
     ZeroMemory(&profiles, sizeof profiles);
     profiles.count = 1;
     wmemset(leaf, L'p', padding);
@@ -1801,13 +2173,13 @@ static void TestLongPaths(const WCHAR *projects)
               SessionEdit_RemoveCopy(&set, row, 0, id, left, ARRAYSIZE(left)) && !FileThere(copied));
     } else Check("a transcript past MAX_PATH is copied", FALSE);
     Check("every file of the session is listed for deletion",
-          SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == 2 &&
+          ListForDeletion(&set, row, 0, &paths, &count) && count == 2 &&
           Listed(paths, count, entry) && Listed(paths, count, transcript));
     for (i = 0; paths && i < count; i++) ready = ready && wcslen(paths[i]) >= MAX_PATH;
     if (paths) HeapFree(GetProcessHeap(), 0, paths);
     if (ready) {
-        Check("nothing runs the session: it can be deleted", SessionEdit_CanDelete(&set, row, error, ARRAYSIZE(error)) && !error[0]);
-        result = SessionEdit_DeleteEverywhere(NULL, &set, row, error, ARRAYSIZE(error));
+        Check("nothing runs the session: it can be deleted", !SessionEdit_IsInUse(&set, row, error, ARRAYSIZE(error)));
+        result = DeleteOne(&set, row, error, ARRAYSIZE(error));
         Check("a deletion needing the Recycle Bin for paths past MAX_PATH is refused with the path",
               result == REMOVE_FAILED && wcsstr(error, entry) != NULL);
         Check("a refused deletion moves nothing", FileThere(entry) && FileThere(transcript) && g_recycle.calls == calls);
@@ -1815,11 +2187,9 @@ static void TestLongPaths(const WCHAR *projects)
 
     window = StartFakeClaude(&profiles.items[0]);
     if (ready && window && Claude_IsRunning(&profiles.items[0])) {
-        Check("a session whose profile runs cannot be deleted, the profile named",
-              !SessionEdit_CanDelete(&set, row, error, ARRAYSIZE(error)) && wcsstr(error, profiles.items[0].name) != NULL);
-        result = SessionEdit_DeleteEverywhere(NULL, &set, row, error, ARRAYSIZE(error));
-        Check("deletion is refused while a profile listing the session runs", result == REMOVE_FAILED && error[0] &&
-              wcsstr(error, profiles.items[0].name) != NULL && FileThere(entry) && FileThere(transcript));
+        result = DeleteOne(&set, row, error, ARRAYSIZE(error));
+        Check("with its profile running, whose entry stays, the refusal names the transcript", result == REMOVE_FAILED &&
+              wcsstr(error, transcript) != NULL && FileThere(entry) && FileThere(transcript) && !RemovalQueued(&profiles.items[0]));
     } else Check("running profile fixture for deletion", FALSE);
     StopFakeClaude(window);
 
@@ -1830,28 +2200,31 @@ static void TestLongPaths(const WCHAR *projects)
     ready = Util_SelfExe(exe, ARRAYSIZE(exe)) &&
             CreateProcessW(exe, NULL, NULL, NULL, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, NULL, NULL, &startup, &child);
     if (ready) {
-        ready = GetProcessTimes(child.hProcess, &created, &exited, &kernel, &user) &&
-                WriteLiveRecord(code, child.dwProcessId, g_longId, ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime) &&
-                WriteLiveRecord(code, GetCurrentProcessId(), g_editIds[0], 1);
-        Check("running Claude Code fixture", ready);
         running = profiles;
         running.items[0].running = TRUE;
         running.items[0].pid = GetCurrentProcessId();
         SessionStore_Free(&set);
+        ready = GetProcessTimes(child.hProcess, &created, &exited, &kernel, &user) && WriteLiveRecord(code, GetCurrentProcessId(), g_longId, 1);
+        loaded = ready && SessionStore_LoadAll(&set, &running, NULL);
+        row = loaded ? FindRow(&set, g_longId) : -1;
+        Check("a record whose process started at another time does not count", row >= 0 && !set.rows[row].live && !set.rows[row].liveOutside);
+        if (loaded) SessionStore_Free(&set);
+        ready = ready && WriteLiveRecord(code, child.dwProcessId, g_longId, ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime);
+        Check("running Claude Code fixture", ready);
         loaded = ready && SessionStore_LoadProfiles(&set, &running);
         row = loaded ? FindRow(&set, g_longId) : -1;
         if (row >= 0) {
-            Check("a session run by a profile's Claude Code is in use there", set.rows[row].live == 1);
-            Check("a profile's Claude Code is found running the session", SessionStore_RunningNow(&running, g_longId, &outside) == 1 && !outside);
-            Check("a record whose process started at another time does not count", SessionStore_RunningNow(&running, g_editIds[0], &outside) == 0 &&
-                  !outside);
+            Check("a session run by a profile's Claude Code is in use there", set.rows[row].live == 1 && !set.rows[row].liveOutside);
+            Check("...and cannot be deleted, the profile named", SessionEdit_IsInUse(&set, row, error, ARRAYSIZE(error)) &&
+                  wcsstr(error, profiles.items[0].name) != NULL);
         } else Check("in-use snapshot loads", FALSE);
         if (loaded) SessionStore_Free(&set);
         loaded = ready && SessionStore_LoadProfiles(&set, &profiles);
         row = loaded ? FindRow(&set, g_longId) : -1;
-        if (row >= 0 && SessionStore_RunningNow(&profiles, g_longId, &outside) == 0 && outside) {
-            Check("a session a Claude Code of no profile runs cannot be deleted", !SessionEdit_CanDelete(&set, row, error, ARRAYSIZE(error)) && error[0]);
-            result = SessionEdit_DeleteEverywhere(NULL, &set, row, error, ARRAYSIZE(error));
+        if (row >= 0) SessionStore_UpdateLive(&set);
+        if (row >= 0 && !set.rows[row].live && set.rows[row].liveOutside) {
+            Check("a session a Claude Code of no profile runs cannot be deleted", SessionEdit_IsInUse(&set, row, error, ARRAYSIZE(error)) && error[0]);
+            result = DeleteOne(&set, row, error, ARRAYSIZE(error));
             Check("deletion is refused while a Claude Code of no profile runs the session",
                   result == REMOVE_FAILED && error[0] && FileThere(entry) && FileThere(transcript));
         } else Check("Claude Code of no profile fixture", FALSE);
@@ -2107,7 +2480,7 @@ static void TestDeleteEverywhere(const WCHAR *projects)
     Check("a session another one works under keeps its working folder",
           row >= 0 && !SessionEdit_RemovesWorkingFolder(&set, row, physical, ARRAYSIZE(physical)));
     Check("so its working folder is not listed for deletion",
-          row >= 0 && SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == 8 && !Listed(paths, count, working));
+          row >= 0 && ListForDeletion(&set, row, 0, &paths, &count) && count == 8 && !Listed(paths, count, working));
     if (paths) HeapFree(GetProcessHeap(), 0, paths);
     paths = NULL;
     SessionStore_Free(&set);
@@ -2119,7 +2492,7 @@ static void TestDeleteEverywhere(const WCHAR *projects)
     }
     Check("a session without a folder takes its working folder with it",
           SessionEdit_RemovesWorkingFolder(&set, row, physical, ARRAYSIZE(physical)) && Core_PathEquals(physical, working));
-    all = SessionEdit_ListFiles(&set, row, &paths, &count, error, ARRAYSIZE(error)) && count == (int)ARRAYSIZE(listed);
+    all = ListForDeletion(&set, row, 0, &paths, &count) && count == (int)ARRAYSIZE(listed);
     for (i = 0; all && i < (int)ARRAYSIZE(listed); i++) all = Listed(paths, count, listed[i]);
     Check("the deletion lists the entries, the staged transcript, the working folder, the transcript kept before, the temporary folders", all);
     Check("a temporary folder too long for the Recycle Bin is not listed", paths && !Listed(paths, count, longTemporary));
@@ -2127,7 +2500,7 @@ static void TestDeleteEverywhere(const WCHAR *projects)
     paths = NULL;
 
     RecycleWill(REMOVE_CANCELLED, NULL);
-    result = SessionEdit_DeleteEverywhere(NULL, &set, row, error, ARRAYSIZE(error));
+    result = DeleteOne(&set, row, error, ARRAYSIZE(error));
     all = result == REMOVE_CANCELLED && g_recycle.calls == 1 && g_recycle.count == (int)ARRAYSIZE(listed);
     for (i = 0; all && i < (int)ARRAYSIZE(listed); i++) all = Recycled(listed[i]) && PathThere(listed[i], i == 3 || i == 4 || i >= 7);
     Check("a deletion declined at Windows' question leaves everything", all);
@@ -2135,7 +2508,7 @@ static void TestDeleteEverywhere(const WCHAR *projects)
           CountMarks(entries[0]) == 0 && CountMarks(entries[1]) == 0 && Util_FileExists(pending));
 
     RecycleWill(REMOVE_DONE, NULL);
-    result = SessionEdit_DeleteEverywhere(NULL, &set, row, error, ARRAYSIZE(error));
+    result = DeleteOne(&set, row, error, ARRAYSIZE(error));
     all = result == REMOVE_DONE && !g_recycle.escaped && g_recycle.calls == 1 && g_recycle.count == (int)ARRAYSIZE(listed);
     for (i = 0; all && i < (int)ARRAYSIZE(listed); i++) all = !PathThere(listed[i], i == 3 || i == 4 || i >= 7);
     Check("a session is deleted everywhere in one go", all && !error[0]);
@@ -2150,7 +2523,7 @@ static void TestDeleteEverywhere(const WCHAR *projects)
     Check("started-during-deletion fixture read", ready);
     if (ready) {
         RecycleWill(REMOVE_DONE, &profiles.items[1]);
-        result = SessionEdit_DeleteEverywhere(NULL, &set, row, error, ARRAYSIZE(error));
+        result = DeleteOne(&set, row, error, ARRAYSIZE(error));
         Check("a deletion overtaken by a profile starting is made", result == REMOVE_DONE && g_recycle.count == 2);
         Check("the profile that did not start gets Claude's mark", DeletedMark(entries[0], g_startedId) > 0);
         Check("the profile that started waits to remove the entry its Claude keeps, unmarked",
@@ -2161,6 +2534,321 @@ static void TestDeleteEverywhere(const WCHAR *projects)
     }
     RecycleWill(REMOVE_DONE, NULL);
     SessionStore_Free(&set);
+}
+
+#define ALL_IDS 13
+
+/* Every conversation of the PC: the sessions of every account, those no
+ * profile lists with what their transcript says of them, how much each
+ * takes, and several deleted in one go. */
+static void TestAllConversations(const WCHAR *projects)
+{
+    static const char described[] =
+        "{\"type\":\"user\",\"cwd\":\"C:\\\\Fixture\\\\Start\",\"message\":{\"role\":\"user\",\"content\":\"First words\"}}\n"
+        "{\"type\":\"ai-title\",\"aiTitle\":\"Claude's title\"}\n"
+        "{\"type\":\"custom-title\",\"customTitle\":\"Older title\"}\n"
+        "{\"type\":\"custom-title\",\"customTitle\":\"My title\"}\n"
+        "{\"type\":\"assistant\",\"cwd\":\"C:\\\\Fixture\\\\Start\\\\sub\",\"timestamp\":\"2026-09-28T23:13:00.461Z\"}\n";
+    static const char prompted[] =
+        "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"Caveat\"}}\n"
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<command-name>/clear</command-name>\"}}\n"
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"  Fix the\\nbuild\"}]}}\n"
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Something else\"}}\n";
+    WCHAR text[ALL_IDS][SESSION_ID_CCH], entries[MAX_PATH], other[MAX_PATH], code[MAX_PATH], path[LONG_PATH_CCH], temporary[MAX_PATH], shortName[32];
+    WCHAR shared[LONG_PATH_CCH], (*paths)[LONG_PATH_CCH] = NULL;
+    char extra[256];
+    const WCHAR *ids[ALL_IDS];
+    ProfileList profiles;
+    Profile *profile = &profiles.items[0];
+    SessionSet set;
+    DeletionReport report;
+    ULONGLONG *bytes;
+    FILETIME created, exited, kernel, user;
+    HANDLE cancel;
+    HWND window;
+    BOOL ready;
+    int i, row, rows[4], count = 0;
+    for (i = 0; i < ALL_IDS; i++) {
+        StringCchPrintfW(text[i], ARRAYSIZE(text[i]), L"%08x-6666-4666-8666-666666666666", (unsigned)i);
+        ids[i] = text[i];
+    }
+    ZeroMemory(&profiles, sizeof profiles);
+    profiles.count = 1;
+    ready = PrepareProfile(profile, L"All", L"all\\A", L"account-now", L"organization-now", entries, ARRAYSIZE(entries)) &&
+            Join(profile->storageDir, L"claude-code-sessions\\account-before\\organization-before", other, ARRAYSIZE(other)) && MakeDir(other) &&
+            CodeDir(projects, code, ARRAYSIZE(code)) && GetEnvironmentVariableW(L"CLAUDE_CODE_TMPDIR", temporary, ARRAYSIZE(temporary)) > 0 &&
+            /* 0: in the account in use, and used later in another one. */
+            WriteUsedEntry(entries, ids[0], L"C:\\Fixture\\Zero", "Now", 1000, "") && WriteUsedEntry(other, ids[0], L"C:\\Fixture\\Zero", "Before", 5000, "") &&
+            WriteTranscript(projects, ids[0]) &&
+            /* 1: in the other account only, gone on from 4. */
+            SUCCEEDED(StringCchPrintfA(extra, sizeof extra, ",\"priorCliSessionIds\":[\"%ls\"]", ids[4])) &&
+            WriteUsedEntry(other, ids[1], L"C:\\Fixture\\One", "Other account", 2000, extra) && WriteTranscript(projects, ids[1]) && WriteTranscript(projects, ids[4]) &&
+            /* 2, 3 and 6: in no profile. */
+            SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\fixture\\%s.jsonl", projects, ids[2])) && Save(path, described) &&
+            SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\fixture\\%s\\subagents\\a.txt", projects, ids[2])) && Save(path, "12345") &&
+            SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\file-history\\%s\\b", code, ids[2])) && Save(path, "1234567") &&
+            SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\debug\\%s.txt", code, ids[2])) && Save(path, "12") &&
+            SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\claude\\C--Fixture\\%s\\c", temporary, ids[2])) && Save(path, "1234") &&
+            Core_ShortTempName(ids[2], shortName, ARRAYSIZE(shortName)) &&
+            SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\claude\\s\\%s\\d", temporary, shortName)) && Save(path, "123") &&
+            SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\fixture\\%s.jsonl", projects, ids[3])) && Save(path, prompted) &&
+            SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\fixture\\%s.jsonl", projects, ids[6])) && Save(path, "{}\n") &&
+            /* 5: moved to the cloud, its beginning still here. */
+            WriteUsedEntry(entries, ids[5], L"C:\\Fixture", "Cloud", 1000, ",\"cloudSessionId\":\"cloud\"") && WriteTranscript(projects, ids[5]) &&
+            /* 7 and 8 went on from 9; 10 and 11 from 12. */
+            SUCCEEDED(StringCchPrintfA(extra, sizeof extra, ",\"priorCliSessionIds\":[\"%ls\"]", ids[9])) &&
+            WriteUsedEntry(entries, ids[7], L"C:\\Fixture", "Seven", 1000, extra) && WriteUsedEntry(entries, ids[8], L"C:\\Fixture", "Eight", 1000, extra) &&
+            SUCCEEDED(StringCchPrintfA(extra, sizeof extra, ",\"priorCliSessionIds\":[\"%ls\"]", ids[12])) &&
+            WriteUsedEntry(entries, ids[10], L"C:\\Fixture", "Ten", 1000, extra) && WriteUsedEntry(entries, ids[11], L"C:\\Fixture", "Eleven", 1000, extra);
+    for (i = 7; i < ALL_IDS && ready; i++) ready = WriteTranscript(projects, ids[i]);
+    ready = ready && SessionStore_LoadAll(&set, &profiles, NULL);
+    Check("every conversation fixtures ready", ready);
+    if (!ready) return;
+
+    row = SessionStore_FindRow(&set, ids[0]);
+    Check("a session goes by its entry in the account in use, even when another account used it later", row >= 0 &&
+          wcscmp(set.entries[set.rows[row].entry[0]].title, L"Now") == 0 && !set.entries[set.rows[row].entry[0]].otherAccount &&
+          (i = set.entries[set.rows[row].entry[0]].duplicate) >= 0 && set.entries[i].otherAccount && wcscmp(set.entries[i].title, L"Before") == 0);
+    row = SessionStore_FindRow(&set, ids[1]);
+    Check("a session only another account lists is found", row >= 0 && set.rows[row].entry[0] >= 0 && set.entries[set.rows[row].entry[0]].otherAccount);
+    row = SessionStore_FindRow(&set, ids[2]);
+    Check("a conversation no profile lists goes by the title someone gave it last", row >= 0 && set.rows[row].entry[0] < 0 &&
+          wcscmp(SessionStore_RowTitle(&set, &set.rows[row]), L"My title") == 0);
+    Check("...with the folder it started in and the time of its last message", row >= 0 && wcscmp(set.rows[row].cwd, L"C:\\Fixture\\Start") == 0 &&
+          set.rows[row].lastActivity == 1790637180000ULL);
+    row = SessionStore_FindRow(&set, ids[3]);
+    Check("one without a title goes by what the user first asked, on one line", row >= 0 && wcscmp(SessionStore_RowTitle(&set, &set.rows[row]), L"Fix the build") == 0);
+    row = SessionStore_FindRow(&set, ids[6]);
+    Check("one that says nothing was last used when its file was written", row >= 0 && !SessionStore_RowTitle(&set, &set.rows[row])[0] &&
+          set.rows[row].lastActivity <= NowMs() && NowMs() - set.rows[row].lastActivity < 120000);
+    Check("a transcript a session went on from is that session's, in any account", SessionStore_FindRow(&set, ids[4]) < 0 && SessionStore_FindRow(&set, ids[9]) < 0);
+    Check("what is left here of a session moved to the cloud is not one no profile lists", SessionStore_FindRow(&set, ids[5]) < 0);
+
+    bytes = (ULONGLONG *)HeapAlloc(GetProcessHeap(), 0, (size_t)set.rowCount * sizeof *bytes);
+    Check("the sizes are measured", bytes && SessionEdit_Measure(&set, bytes, NULL));
+    if (bytes) {
+        const ULONGLONG written = sizeof "{\"type\":\"user\"}\n" - 1;   /* WriteTranscript's */
+        row = SessionStore_FindRow(&set, ids[2]);
+        Check("a conversation's size counts all that goes with it", row >= 0 && bytes[row] == sizeof described - 1 + 5 + 7 + 2 + 4 + 3);
+        row = SessionStore_FindRow(&set, ids[1]);
+        Check("...and the transcript it went on from", row >= 0 && bytes[row] == 2 * written);
+        row = SessionStore_FindRow(&set, ids[7]);
+        Check("...not one that another session went on from too", row >= 0 && bytes[row] == written);
+        cancel = CreateEventW(NULL, TRUE, TRUE, NULL);
+        Check("a measure can be cancelled", cancel && !SessionEdit_Measure(&set, bytes, cancel) && !SessionStore_LoadAll(&set, &profiles, cancel));
+        if (cancel) CloseHandle(cancel);
+        HeapFree(GetProcessHeap(), 0, bytes);
+    }
+    SessionStore_Free(&set);
+
+    /* Three go and one a Claude Code runs stays, while their profile's Claude runs. */
+    window = StartFakeClaude(profile);
+    ready = window && GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user) &&
+            WriteLiveRecord(code, GetCurrentProcessId(), ids[3], ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime) &&
+            SessionStore_LoadAll(&set, &profiles, NULL);
+    for (i = 0; i < 4 && ready; i++) ready = (rows[i] = SessionStore_FindRow(&set, ids[i])) >= 0;
+    Check("several sessions to delete are ready", ready);
+    if (ready) {
+        RecycleWill(REMOVE_DONE, NULL);
+        Check("several sessions are deleted in one go", SessionEdit_Delete(NULL, &set, rows, 4, &report) == REMOVE_DONE && g_recycle.calls == 1 && !g_recycle.escaped);
+        Check("one a Claude Code runs stays, and is reported", report.gone == 3 && report.left == 1 && report.firstLeft == rows[3] && report.reason[0] &&
+              SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\fixture\\%s.jsonl", projects, ids[3])) && FileThere(path));
+        for (i = 0; i < 5; i++)
+            if (i != 3) ready = ready && SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\fixture\\%s.jsonl", projects, ids[i])) && !FileThere(path);
+        Check("the conversations of the others are gone, with the one they went on from", ready);
+        Check("the other account's entries are gone, with Claude's marks beside them", !(EntryPath(other, ids[0], path, ARRAYSIZE(path)) && FileThere(path)) &&
+              !(EntryPath(other, ids[1], path, ARRAYSIZE(path)) && FileThere(path)) && DeletedMark(other, ids[0]) && DeletedMark(other, ids[1]) &&
+              DeletedMark(other, ids[4]) && CountMarks(other) == 3);
+        Check("the entry its running Claude has stays, its removal waiting", EntryPath(entries, ids[0], path, ARRAYSIZE(path)) && FileThere(path) &&
+              RemovalQueued(profile) && CountMarks(entries) == 0);
+        StopFakeClaude(window);
+        window = NULL;
+        Check("...and is made once that Claude closes", SessionEdit_ApplyPendingAfterRun(profile) == 1 && !FileThere(path) && DeletedMark(entries, ids[0]));
+    }
+    StopFakeClaude(window);
+    SessionStore_Free(&set);
+    if (SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\sessions\\%lu.json", code, GetCurrentProcessId()))) RemoveFixture(path);
+
+    /* A transcript two sessions went on from. */
+    ready = SessionStore_LoadAll(&set, &profiles, NULL) && (rows[0] = SessionStore_FindRow(&set, ids[7])) >= 0 && (rows[1] = SessionStore_FindRow(&set, ids[8])) >= 0 &&
+            (rows[2] = SessionStore_FindRow(&set, ids[10])) >= 0 && (rows[3] = SessionStore_FindRow(&set, ids[11])) >= 0;
+    Check("sessions gone on from the same one are ready", ready);
+    if (ready) {
+        StringCchPrintfW(shared, ARRAYSIZE(shared), L"%s\\fixture\\%s.jsonl", projects, ids[9]);
+        RecycleWill(REMOVE_DONE, NULL);
+        Check("one of two sessions deleted leaves what the other went on from", SessionEdit_Delete(NULL, &set, rows, 1, &report) == REMOVE_DONE && FileThere(shared));
+        StringCchPrintfW(shared, ARRAYSIZE(shared), L"%s\\fixture\\%s.jsonl", projects, ids[12]);
+        RecycleWill(REMOVE_DONE, NULL);
+        Check("both deleted take it with them, once", SessionEdit_Delete(NULL, &set, rows + 2, 2, &report) == REMOVE_DONE && report.gone == 2 && !FileThere(shared) &&
+              Recycled(shared) && g_recycle.count == 5);
+        Check("a session with nothing left to list lists nothing", ListForDeletion(&set, rows[2], 1, &paths, &count) && count == 0);
+        if (paths) HeapFree(GetProcessHeap(), 0, paths);
+    }
+    SessionStore_Free(&set);
+    RecycleWill(REMOVE_DONE, NULL);
+}
+
+/* The clean-up window's messages until its read has ended. */
+static BOOL WaitForRead(Cleanup *state)
+{
+    ULONGLONG deadline = GetTickCount64() + 10000;
+    MSG message;
+    while (state->thread && GetTickCount64() < deadline) {
+        while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        if (state->thread) MsgWaitForMultipleObjectsEx(0, NULL, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+    return !state->thread;
+}
+
+/* The item of the table that shows session `id`, -1 for none. */
+static int ItemOf(const Cleanup *state, const WCHAR *id)
+{
+    int i, items = ListView_GetItemCount(state->table);
+    for (i = 0; i < items && !Core_EqualsI(state->shown->set.rows[RowOf(state->table, i)].key, id); i++) {}
+    return i < items ? i : -1;
+}
+
+/* What the table shows of session `id` in a column. */
+static BOOL Shows(const Cleanup *state, const WCHAR *id, int column, const WCHAR *expected)
+{
+    WCHAR text[MAX_PATH];
+    LVITEMW item = { 0 };
+    int index = ItemOf(state, id);
+    item.iSubItem = column;
+    item.pszText = text;
+    item.cchTextMax = ARRAYSIZE(text);
+    text[0] = 0;
+    SendMessageW(state->table, LVM_GETITEMTEXTW, (WPARAM)index, (LPARAM)&item);
+    return index >= 0 && wcscmp(text, expected) == 0;
+}
+
+static BOOL StatusSays(const Cleanup *state, const WCHAR *format, int count, ULONGLONG bytes)
+{
+    WCHAR text[256], expected[256], size[32];
+    GetDlgItemTextW(state->dialog, IDC_C_STATUS, text, ARRAYSIZE(text));
+    Localize_Size(bytes, size, ARRAYSIZE(size));
+    return SUCCEEDED(StringCchPrintfW(expected, ARRAYSIZE(expected), format, count, size)) && wcscmp(text, expected) == 0;
+}
+
+static void ClickColumn(const Cleanup *state, int column)
+{
+    NMLISTVIEW click = { 0 };
+    click.hdr.hwndFrom = state->table;
+    click.hdr.idFrom = IDC_C_LIST;
+    click.hdr.code = LVN_COLUMNCLICK;
+    click.iItem = -1;
+    click.iSubItem = column;
+    SendMessageW(state->dialog, WM_NOTIFY, IDC_C_LIST, (LPARAM)&click);
+}
+
+static int ArrowOf(const Cleanup *state, int column)
+{
+    HDITEMW item = { 0 };
+    item.mask = HDI_FORMAT;
+    Header_GetItem(ListView_GetHeader(state->table), column, &item);
+    return item.fmt & (HDF_SORTUP | HDF_SORTDOWN);
+}
+
+/* The clean-up window, never shown: what it lists, sorted, ticked, deleted. */
+static void TestCleanupWindow(const WCHAR *projects)
+{
+    WCHAR text[4][SESSION_ID_CCH], entries[MAX_PATH], code[MAX_PATH], path[LONG_PATH_CCH], shown[MAX_PATH];
+    const WCHAR *ids[4];
+    char *filler = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 300 * 1024 + 1);
+    ProfileList profiles;
+    Cleanup state;
+    FILETIME created, exited, kernel, user;
+    ULONGLONG largest = ~0ULL;
+    BOOL ready, sorted = TRUE;
+    int i, items, first;
+    for (i = 0; i < 4; i++) {
+        StringCchPrintfW(text[i], ARRAYSIZE(text[i]), L"%08x-7777-4777-8777-777777777777", (unsigned)i);
+        ids[i] = text[i];
+    }
+    ZeroMemory(&profiles, sizeof profiles);
+    ZeroMemory(&state, sizeof state);
+    profiles.count = 1;
+    ready = filler && PrepareProfile(&profiles.items[0], L"Cleaned", L"clean\\A", L"account", L"organization", entries, ARRAYSIZE(entries)) &&
+            CodeDir(projects, code, ARRAYSIZE(code));
+    /* 0: 300 KB; 1: 200 KB, archived; 2: 100 KB, in no profile; 3: run by this process. */
+    for (i = 0; i < 4 && ready; i++) {
+        memset(filler, ' ', 300 * 1024);
+        filler[(i < 3 ? 300 - 100 * i : 50) * 1024] = 0;
+        ready = SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\clean\\%s.jsonl", projects, ids[i])) && Save(path, filler);
+    }
+    ready = ready && WriteUsedEntry(entries, ids[0], L"C:\\Fixture\\Clean", "Biggest", 1790637180000ULL, "") &&
+            WriteUsedEntry(entries, ids[1], L"C:\\Fixture\\Clean", "Another", 1790637190000ULL, ",\"isArchived\":true") &&
+            WriteUsedEntry(entries, ids[3], L"C:\\Fixture\\Clean", "Running", 1790637200000ULL, "") &&
+            GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user) &&
+            WriteLiveRecord(code, GetCurrentProcessId(), ids[3], ((ULONGLONG)created.dwHighDateTime << 32) | created.dwLowDateTime) &&
+            (state.cancel = CreateEventW(NULL, TRUE, FALSE, NULL)) != NULL;
+    if (filler) HeapFree(GetProcessHeap(), 0, filler);
+    g_hInst = GetModuleHandleW(NULL);
+    state.profiles = profiles;
+    state.sortColumn = COLUMN_SIZE;
+    state.descending = TRUE;
+    ready = ready && CreateDialogParamW(g_hInst, MAKEINTRESOURCEW(IDD_CLEANUP), NULL, CleanupProc, (LPARAM)&state) != NULL;
+    Check("the clean-up window opens, nothing to press yet", ready && state.thread && !IsWindowEnabled(GetDlgItem(state.dialog, IDOK)));
+    if (!ready || !WaitForRead(&state) || !state.shown) {
+        Check("the clean-up window reads the conversations", FALSE);
+        if (state.dialog) DestroyWindow(state.dialog);
+        return;
+    }
+    items = ListView_GetItemCount(state.table);
+    for (i = 0; i < items; i++) {
+        const ULONGLONG bytes = state.shown->item[RowOf(state.table, i)].bytes;
+        sorted = sorted && bytes <= largest;
+        largest = bytes;
+    }
+    Check("the largest conversations come first, the column saying so", sorted && items >= 4 && ArrowOf(&state, COLUMN_SIZE) == HDF_SORTDOWN && !ArrowOf(&state, COLUMN_TITLE));
+    Check("all are counted", StatusSays(&state, TR(L"Conversations: %d (%s)"), items, state.shown->bytes));
+    first = ItemOf(&state, ids[0]);
+    Check("...in that order", first >= 0 && ItemOf(&state, ids[1]) > first && ItemOf(&state, ids[2]) > ItemOf(&state, ids[1]));
+    Localize_Size(300 * 1024, shown, ARRAYSIZE(shown));
+    Check("each shows its title, folder, profile and size", Shows(&state, ids[0], COLUMN_TITLE, L"Biggest") && Shows(&state, ids[0], COLUMN_FOLDER, L"Clean") &&
+          Shows(&state, ids[0], COLUMN_PROFILES, L"Cleaned") && Shows(&state, ids[0], COLUMN_SIZE, shown));
+    StringCchPrintfW(shown, ARRAYSIZE(shown), L"Cleaned%s", TR(L" \x00B7 archived"));
+    Check("an archived session says so", Shows(&state, ids[1], COLUMN_PROFILES, shown));
+    Check("so does one no profile lists", Shows(&state, ids[2], COLUMN_PROFILES, TR(L"In no profile")));
+    StringCchPrintfW(shown, ARRAYSIZE(shown), L"Cleaned%s", TR(L" \x00B7 in use"));
+    Check("and one in use, which has no check box", Shows(&state, ids[3], COLUMN_PROFILES, shown) &&
+          !ListView_GetItemState(state.table, ItemOf(&state, ids[3]), LVIS_STATEIMAGEMASK) && ListView_GetItemState(state.table, first, LVIS_STATEIMAGEMASK));
+
+    ClickColumn(&state, COLUMN_TITLE);
+    Check("a click on a title sorts by it, from A to Z", ItemOf(&state, ids[1]) < ItemOf(&state, ids[0]) && ItemOf(&state, ids[0]) < ItemOf(&state, ids[3]) &&
+          ArrowOf(&state, COLUMN_TITLE) == HDF_SORTUP && !ArrowOf(&state, COLUMN_SIZE));
+    ClickColumn(&state, COLUMN_TITLE);
+    Check("...a second one from Z to A", ItemOf(&state, ids[1]) > ItemOf(&state, ids[0]) && ArrowOf(&state, COLUMN_TITLE) == HDF_SORTDOWN);
+    ClickColumn(&state, COLUMN_WHEN);
+    Check("dates sort from the latest", ItemOf(&state, ids[3]) < ItemOf(&state, ids[1]) && ItemOf(&state, ids[1]) < ItemOf(&state, ids[0]));
+
+    ListView_SetCheckState(state.table, ItemOf(&state, ids[0]), TRUE);
+    ListView_SetCheckState(state.table, ItemOf(&state, ids[2]), TRUE);
+    ListView_SetCheckState(state.table, ItemOf(&state, ids[1]), TRUE);
+    ListView_SetCheckState(state.table, ItemOf(&state, ids[1]), FALSE);
+    Check("what is ticked is counted and can go", StatusSays(&state, TR(L"Ticked: %d (%s)"), 2, 400 * 1024) && IsWindowEnabled(GetDlgItem(state.dialog, IDOK)));
+    ClickColumn(&state, COLUMN_SIZE);
+    Check("sorting keeps the ticks", ListView_GetCheckState(state.table, ItemOf(&state, ids[0])) && ListView_GetCheckState(state.table, ItemOf(&state, ids[2])) &&
+          !ListView_GetCheckState(state.table, ItemOf(&state, ids[1])) && state.ticked == 2);
+    RecycleWill(REMOVE_DONE, NULL);
+    g_cleanupAnswer = FALSE;
+    SendMessageW(state.dialog, WM_COMMAND, IDOK, 0);
+    Check("nothing goes when the question is declined", g_cleanupAsked[0] && g_recycle.calls == 0 && !state.thread && state.ticked == 2);
+    g_cleanupAnswer = TRUE;
+    SendMessageW(state.dialog, WM_COMMAND, IDOK, 0);
+    Check("the ticked conversations go in one go, and the others are read again", g_recycle.calls == 1 && !g_recycle.escaped && state.deleted && state.thread &&
+          WaitForRead(&state) && state.shown);
+    if (state.shown)
+        Check("they are no longer listed, the others are, nothing ticked", ItemOf(&state, ids[0]) < 0 && ItemOf(&state, ids[2]) < 0 && ItemOf(&state, ids[1]) >= 0 &&
+              ListView_GetItemCount(state.table) == items - 2 && !state.ticked && !IsWindowEnabled(GetDlgItem(state.dialog, IDOK)) && !g_cleanupTold[0]);
+    StartReading(&state);
+    DestroyWindow(state.dialog);
+    Check("closing the window ends a read under way", !state.thread);
+    CloseHandle(state.cancel);
+    Free(state.found);
+    Free(state.shown);
+    if (SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\sessions\\%lu.json", code, GetCurrentProcessId()))) RemoveFixture(path);
+    RecycleWill(REMOVE_DONE, NULL);
 }
 
 typedef struct ConcurrentRead {
@@ -2386,6 +3074,274 @@ static void TestBackgroundView(const ProfileList *profiles)
     Check("background fixture does not create logical stock directory", !Util_DirExists(profiles->items[0].dataDir));
 }
 
+/* ----------------------------------------------- a profile's taskbar menu */
+
+#define RECENT_WAIT_MS  5000        /* at most, for a follower to write */
+#define RECENT_STILL_MS 600         /* long enough for a follower that had something to write */
+
+static void ResetMenu(void)
+{
+    if (g_menu.takenOff) IObjectArray_Release(g_menu.takenOff);
+    ZeroMemory(&g_menu, sizeof g_menu);
+    InitializeSRWLock(&g_menu.lock);
+    g_menu.slots = RECENT_SESSIONS;
+}
+
+/* The menu shows `count` sessions: the ids `shown`, in that order. */
+static BOOL MenuShows(const WCHAR *const *shown, int count)
+{
+    BOOL same;
+    int i;
+    AcquireSRWLockShared(&g_menu.lock);
+    same = g_menu.count == count;
+    for (i = 0; same && i < count; i++) same = Core_EndsWithI(g_menu.item[i].args, shown[i]);
+    ReleaseSRWLockShared(&g_menu.lock);
+    return same;
+}
+
+static int MenuWrites(void)
+{
+    int writes;
+    AcquireSRWLockShared(&g_menu.lock);
+    writes = g_menu.begun;
+    ReleaseSRWLockShared(&g_menu.lock);
+    return writes;
+}
+
+/* What the manager does at each read of the sessions: TRUE when a list was written. */
+static BOOL ManagerReads(void)
+{
+    SessionSet set;
+    int before = MenuWrites();
+    if (!SessionStore_LoadProfiles(&set, &g_recentProfiles)) return FALSE;
+    TestedRecent_Write(TestedRecent_Collect(&set));
+    SessionStore_Free(&set);
+    return MenuWrites() != before;
+}
+
+/* The user takes `count` of the sessions shown off the menu, the first ones. */
+static BOOL TakeOff(int count)
+{
+    IObjectCollection *items = NULL;
+    BOOL ok = SUCCEEDED(CoCreateInstance(&CLSID_EnumerableObjectCollection, NULL, CLSCTX_INPROC_SERVER, &IID_IObjectCollection, (void **)&items));
+    int i;
+    for (i = 0; ok && i < count; i++) {
+        IShellLinkW *link = NULL;
+        ok = SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link)) &&
+             SUCCEEDED(IShellLinkW_SetArguments(link, g_menu.item[i].args)) && SUCCEEDED(SetTitle(link, g_menu.item[i].title)) &&
+             SUCCEEDED(IObjectCollection_AddObject(items, (IUnknown *)link));
+        if (link) IShellLinkW_Release(link);
+    }
+    if (ok) ok = SUCCEEDED(IObjectCollection_QueryInterface(items, &IID_IObjectArray, (void **)&g_menu.takenOff));
+    if (items) IObjectCollection_Release(items);
+    return ok;
+}
+
+static BOOL WaitForMenu(const WCHAR *const *shown, int count)
+{
+    ULONGLONG deadline = GetTickCount64() + RECENT_WAIT_MS;
+    while (!MenuShows(shown, count) && GetTickCount64() < deadline) Sleep(10);
+    return MenuShows(shown, count);
+}
+
+static BOOL MarkKept(const Profile *profile)
+{
+    return Util_RegValueExists(HKEY_CURRENT_USER, RECENT_FIXTURE_ROOT L"\\Recent", profile->folder);
+}
+
+static BOOL TakenOffKept(const Profile *profile, const WCHAR *id)
+{
+    WCHAR key[MAX_PATH];
+    return SUCCEEDED(StringCchPrintfW(key, ARRAYSIZE(key), RECENT_FIXTURE_ROOT L"\\Recent\\%s", profile->folder)) &&
+           Util_RegValueExists(HKEY_CURRENT_USER, key, id);
+}
+
+/* What the menu of a closed profile shows, as the manager writes it. */
+static void TestRecentList(const WCHAR *projects, const WCHAR *entries, const WCHAR *const *ids)
+{
+    const WCHAR *latest[RECENT_SESSIONS + 2];
+    Profile *profile = &g_recentProfiles.items[0];
+    WCHAR scratch[MAX_PATH], args[MAX_PATH], self[MAX_PATH], aumid[AUMID_CCH];
+    ProfileList none;
+    SessionSet set;
+    HANDLE follower;
+    int i;
+    BOOL ready = Join(profile->dataDir, L"scratch-workspaces\\recent\\organization\\scratch-one", scratch, ARRAYSIZE(scratch)) &&
+                 Util_SelfExe(self, ARRAYSIZE(self)) &&
+                 WriteUsedEntry(entries, ids[0], L"C:\\Fixture\\One", "First", 1000, "") && WriteTranscript(projects, ids[0]) &&
+                 WriteUsedEntry(entries, ids[1], scratch, "Second", 3000, "") && WriteTranscript(projects, ids[1]) &&
+                 WriteUsedEntry(entries, ids[2], L"C:\\Fixture\\Three", "", 2000, "") && WriteTranscript(projects, ids[2]) &&
+                 WriteUsedEntry(entries, ids[3], L"C:\\Fixture", "Archived", 9000, ",\"isArchived\":true") && WriteTranscript(projects, ids[3]) &&
+                 WriteUsedEntry(entries, ids[4], L"C:\\Fixture", "Without a conversation", 9000, "");
+    Check("recent sessions fixtures created", ready);
+    if (!ready) return;
+    latest[0] = ids[1];
+    latest[1] = ids[2];
+    latest[2] = ids[0];
+    Core_ProfileAumid(profile->folder, aumid, ARRAYSIZE(aumid));
+    StringCchPrintfW(args, ARRAYSIZE(args), L"--launch \"%s\" %s", profile->folder, ids[0]);
+
+    ResetMenu();
+    Check("the manager writes a closed profile's menu", ManagerReads() && g_menu.committed == 1);
+    Check("it shows the sessions last used first, without the archived ones and those without a conversation", MenuShows(latest, 3));
+    Check("in the list of the profile's taskbar button", wcscmp(g_menu.aumid, aumid) == 0 && wcscmp(g_menu.category, TR(L"Recent sessions")) == 0);
+    Check("a session opens in its profile", wcscmp(g_menu.item[2].args, args) == 0 && Core_EqualsI(g_menu.item[2].exe, self) &&
+          wcscmp(g_menu.item[2].icon, RECENT_FIXTURE_ICON) == 0);
+    Check("under its title, with its folder in the tip", wcscmp(g_menu.item[2].title, L"First") == 0 && wcscmp(g_menu.item[2].tip, L"C:\\Fixture\\One") == 0);
+    Check("a session without a folder names none", wcscmp(g_menu.item[0].title, L"Second") == 0 && g_menu.item[0].tip[0] == 0);
+    Check("a session without a title says so", wcscmp(g_menu.item[1].title, TR(L"Untitled session")) == 0);
+    Check("a menu that shows it all already is not written again", !ManagerReads());
+    Check("a session used again goes first", WriteUsedEntry(entries, ids[0], L"C:\\Fixture\\One", "First", 4000, "") && ManagerReads() &&
+          Core_EndsWithI(g_menu.item[0].args, ids[0]) && g_menu.count == 3);
+    Check("...and stays first without a write while it works", WriteUsedEntry(entries, ids[0], L"C:\\Fixture\\One", "First", 5000, "") && !ManagerReads());
+    Check("a session renamed is written", WriteUsedEntry(entries, ids[0], L"C:\\Fixture\\One", "Renamed", 5000, "") && ManagerReads() &&
+          wcscmp(g_menu.item[0].title, L"Renamed") == 0);
+    TestedRecent_Renew(profile->folder);
+    Check("a menu whose icons or language changed is written again", ManagerReads() && !ManagerReads());
+
+    /* Taken off by the user. */
+    latest[0] = ids[1];
+    latest[1] = ids[2];
+    Check("the user takes the first session off", TakeOff(1) && WriteUsedEntry(entries, ids[2], L"C:\\Fixture\\Three", "Third", 2000, "") && ManagerReads());
+    Check("it does not come back with the next change", g_menu.committed == 5 && MenuShows(latest, 2) && TakenOffKept(profile, ids[0]));
+    Check("...nor with the ones after", WriteUsedEntry(entries, ids[2], L"C:\\Fixture\\Three", "Third again", 2000, "") && ManagerReads() && MenuShows(latest, 2));
+    latest[2] = ids[1];
+    latest[1] = ids[2];
+    latest[0] = ids[0];
+    latest[1] = ids[1];
+    latest[2] = ids[2];
+    Check("it comes back once it is used again", WriteUsedEntry(entries, ids[0], L"C:\\Fixture\\One", "Renamed", Util_UnixTimeMs() + 1000, "") &&
+          ManagerReads() && MenuShows(latest, 3));
+
+    /* No more than Windows shows, nor than the menu holds. */
+    ready = TRUE;
+    for (i = 5; i < 5 + RECENT_SESSIONS && ready; i++)
+        ready = WriteUsedEntry(entries, ids[i], L"C:\\Fixture", "More", Util_UnixTimeMs() + 2000 + (ULONGLONG)i, "") && WriteTranscript(projects, ids[i]);
+    Check("more sessions than the menu holds", ready && ManagerReads() && g_menu.count == RECENT_SESSIONS && Core_EndsWithI(g_menu.item[0].args, ids[4 + RECENT_SESSIONS]));
+    g_menu.slots = 4;
+    TestedRecent_Renew(profile->folder);
+    Check("no more than Windows is set to show", ManagerReads() && g_menu.count == 4);
+    g_menu.slots = 0;
+    TestedRecent_Renew(profile->folder);
+    Check("none when Windows is set to show none", ManagerReads() && g_menu.count == 0 && g_menu.deleted == 1 && wcscmp(g_menu.deletedAumid, aumid) == 0);
+    g_menu.slots = RECENT_SESSIONS;
+
+    /* Windows' recently opened items turned off. */
+    g_menu.appendAnswer = E_ACCESSDENIED;
+    TestedRecent_Renew(profile->folder);
+    Check("with Windows' recently opened items turned off, the menu has no list", ManagerReads() && g_menu.count == 0 && g_menu.deleted == 2);
+    Check("...and none is tried again until something changes", !ManagerReads());
+    g_menu.appendAnswer = S_OK;
+    TestedRecent_Renew(profile->folder);
+    Check("the list comes back with them", ManagerReads() && g_menu.count == RECENT_SESSIONS);
+
+    /* Who writes it, and when nobody does. */
+    StringCchPrintfW(args, ARRAYSIZE(args), FOLLOWER_EVENT L"%08lX", (unsigned long)Core_HashIgnoringCase(profile->folder));
+    follower = CreateEventW(NULL, FALSE, FALSE, args);
+    TestedRecent_Renew(profile->folder);
+    Check("a profile whose watcher follows its sessions is left to it, which is asked to write again",
+          follower && !ManagerReads() && WaitForSingleObject(follower, 0) == WAIT_OBJECT_0);
+    if (follower) CloseHandle(follower);
+    profile->running = TRUE;
+    Check("Main, running without a watcher, is not written again at once", !ManagerReads());
+    profile->running = FALSE;
+    Check("...a closed profile is", ManagerReads());
+    TestedRecent_Renew(profile->folder);
+    none = g_recentProfiles;
+    if (SessionStore_LoadProfiles(&set, &none)) {
+        RecentBatch *batch = TestedRecent_Collect(&set);
+        g_recentProfiles.count = 0;
+        i = MenuWrites();
+        TestedRecent_Write(batch);
+        Check("a profile deleted since it was read gets no menu", MenuWrites() == i && !MarkKept(profile));
+        g_recentProfiles = none;
+        SessionStore_Free(&set);
+    }
+    Check("its menu is written again", ManagerReads() && MarkKept(profile));
+    TestedRecent_Forget(profile->folder);
+    Check("a profile that is gone leaves neither its menu nor what is kept about it", g_menu.count == 0 && !MarkKept(profile) && !TakenOffKept(profile, ids[0]));
+    Util_RegDeleteTree(HKEY_CURRENT_USER, RECENT_FIXTURE_ROOT);
+    i = MenuWrites();
+    Check("once the program is uninstalled, no menu is written and nothing is kept", !ManagerReads() && MenuWrites() == i &&
+          !Util_RegKeyExists(HKEY_CURRENT_USER, RECENT_FIXTURE_ROOT));
+}
+
+/* The menu of a profile whose Claude runs, as its watcher writes it. */
+static void TestRecentFollower(const WCHAR *projects, const WCHAR *const *ids)
+{
+    const WCHAR *latest[2];
+    Profile *profile = &g_recentProfiles.items[0];
+    WCHAR entries[MAX_PATH], sessions[MAX_PATH];
+    DWORD handlesBefore = 0, handlesAfter = 0;
+    int writes;
+    BOOL ready = Join(profile->storageDir, L"claude-code-sessions\\recent\\organization", entries, ARRAYSIZE(entries)) &&
+                 Join(profile->storageDir, L"claude-code-sessions", sessions, ARRAYSIZE(sessions)) &&
+                 Util_RegSetString(HKEY_CURRENT_USER, RECENT_FIXTURE_ROOT, L"InstallPath", L"fixture") && RemoveFixture(sessions);
+    Check("follower fixtures created", ready);
+    if (!ready) return;
+    ResetMenu();
+    /* What a first follower opens for good is not counted. */
+    TestedRecent_Follow(profile->folder);
+    TestedRecent_StopFollowing();
+    GetProcessHandleCount(GetCurrentProcess(), &handlesBefore);
+    TestedRecent_Follow(profile->folder);
+    Check("the manager sees that the profile's menu has a follower", IsFollowed(profile->folder, FALSE) && !ManagerReads());
+    Sleep(RECENT_STILL_MS);
+    Check("a profile without a session has no menu", MenuWrites() == 0);
+    latest[0] = ids[0];
+    Check("the first session of a profile shows without a restart", MakeDir(entries) && WriteTranscript(projects, ids[0]) &&
+          WriteUsedEntry(entries, ids[0], L"C:\\Fixture", "Followed", 1000, "") && WaitForMenu(latest, 1));
+    latest[0] = ids[1];
+    latest[1] = ids[0];
+    Check("...then the next one, first", WriteTranscript(projects, ids[1]) && WriteUsedEntry(entries, ids[1], L"C:\\Fixture", "Next", 2000, "") && WaitForMenu(latest, 2));
+    writes = MenuWrites();
+    Check("a session at work writes nothing more", WriteUsedEntry(entries, ids[1], L"C:\\Fixture", "Next", 3000, ""));
+    Sleep(RECENT_STILL_MS);
+    Check("...while it stays first", MenuWrites() == writes);
+    TestedRecent_Renew(profile->folder);
+    Sleep(RECENT_STILL_MS);
+    Check("asked to, the follower writes the menu again", MenuWrites() == writes + 1 && MarkKept(profile));
+    writes = MenuWrites();
+    latest[0] = ids[0];
+    latest[1] = ids[1];
+    Check("a last session used", WriteUsedEntry(entries, ids[0], L"C:\\Fixture", "Followed", 4000, ""));
+    TestedRecent_StopFollowing();
+    Check("what changed right before Claude closed is written before the follower ends", MenuShows(latest, 2) && MenuWrites() == writes + 1);
+    Check("no one follows the profile then", !IsFollowed(profile->folder, FALSE));
+    GetProcessHandleCount(GetCurrentProcess(), &handlesAfter);
+    Check("a follower leaves no handle open", handlesAfter == handlesBefore);
+    Check("the folders it watched can be moved", MoveFileW(profile->storageDir, sessions) || RemoveFixture(sessions));
+    TestedRecent_Forget(profile->folder);
+}
+
+static void TestRecentSessions(const WCHAR *projects)
+{
+    WCHAR text[5 + RECENT_SESSIONS][SESSION_ID_CCH], entries[MAX_PATH], unused[MAX_PATH];
+    const WCHAR *ids[5 + RECENT_SESSIONS];
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    size_t i;
+    for (i = 0; i < ARRAYSIZE(ids); i++) {
+        StringCchPrintfW(text[i], ARRAYSIZE(text[i]), L"%08x-5555-4555-8555-555555555555", (unsigned)i);
+        ids[i] = text[i];
+    }
+    ZeroMemory(&g_recentProfiles, sizeof g_recentProfiles);
+    g_recentProfiles.count = 2;
+    Util_RegDeleteTree(HKEY_CURRENT_USER, RECENT_FIXTURE_ROOT);
+    if (PrepareProfile(&g_recentProfiles.items[0], L"Recent", L"recent\\A", L"recent", L"organization", entries, ARRAYSIZE(entries)) &&
+        PrepareProfile(&g_recentProfiles.items[1], L"Followed", L"recent\\B", L"recent", L"organization", unused, ARRAYSIZE(unused)) &&
+        Util_RegSetString(HKEY_CURRENT_USER, RECENT_FIXTURE_ROOT, L"InstallPath", L"fixture")) {
+        g_recentProfiles.count = 1;
+        TestRecentList(projects, entries, ids);
+        g_recentProfiles.items[0] = g_recentProfiles.items[1];
+        TestRecentFollower(projects, ids);
+    } else {
+        Check("recent sessions profiles created", FALSE);
+    }
+    ResetMenu();
+    Util_RegDeleteTree(HKEY_CURRENT_USER, RECENT_FIXTURE_ROOT);
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
 static void TestIndexedSessions(void)
 {
     enum { ROWS = 384 };
@@ -2537,6 +3493,8 @@ int wmain(int argc, WCHAR **argv)
             TestDeletionList(&profiles, projects);
             TestOtherTranscripts(projects);
             TestDeleteEverywhere(projects);
+            TestAllConversations(projects);
+            TestCleanupWindow(projects);
             TestEntryCounts();
             TestLongPaths(projects);
             TestCancelledRead();
@@ -2544,6 +3502,7 @@ int wmain(int argc, WCHAR **argv)
             TestBackgroundView(&profiles);
             TestIndexedSessions();
             TestGroupAliases();
+            TestRecentSessions(projects);
         }
         Check("nothing outside the fixture was given to the Recycle Bin", !g_recycle.escaped);
         StopStartedClaude();

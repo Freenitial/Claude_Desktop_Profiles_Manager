@@ -28,7 +28,6 @@
 #define GROUP_BADGE_GAP_DIPS  5    /* between the "Shortcuts for" badge and its text */
 #define GROUP_BADGE_OVERHANG  2    /* pixels the badge is taller than the label's capitals */
 #define PREVIEW_ICON_DIPS     32   /* the profile dialog's icon */
-#define FIRST_COLUMN_WIDTH    60   /* any: Gui_LayoutProfileColumns sizes the columns */
 
 /* Set once the manager's window exists: a second launch waits for it while
  * the first one still repairs its install. */
@@ -59,6 +58,7 @@ typedef struct MainState {
     int          groupBadgeSize;
     HANDLE       outsideThread;    /* waits for outside changes (WatchOutside) */
     HANDLE       outsideStop;
+    HANDLE       claudeUpdated;   /* ClaudeUpdate_Watch's */
     HANDLE       readyEvent;       /* MANAGER_READY_EVENT */
     HICON        bigIcon;
     HICON        smallIcon;
@@ -179,6 +179,24 @@ static void RebuildImages(int *rowImages)
     }
     previous = ListView_SetImageList(g_manager.list, images, LVSIL_SMALL);
     if (previous) ImageList_Destroy(previous);
+}
+
+/* The profile list's columns, titled in the current language: added the
+ * first time, renamed after. Windows never draws the title of a column that
+ * was added without one. */
+void Gui_TitleProfileColumns(HWND list)
+{
+    const int added = Header_GetItemCount(ListView_GetHeader(list));
+    LVCOLUMNW column;
+    const WCHAR *title;
+    int i;
+    ZeroMemory(&column, sizeof column);
+    column.mask = LVCF_TEXT;
+    for (i = 0; (title = Theme_ProfileColumnTitle(i)) != NULL; i++) {
+        column.pszText = (LPWSTR)TR(title);
+        if (i < added) ListView_SetColumn(list, i, &column);
+        else ListView_InsertColumn(list, i, &column);
+    }
 }
 
 /* Default widths are independent of profile names and the selected language.
@@ -455,6 +473,8 @@ static void ApplyBadge(const Profile *before, const Profile *after, const WCHAR 
     links = Shortcut_Refresh(before, after, icon);
     TaskbarPin_Refresh(before, after, icon);
     Taskbar_Refresh(after, links);   /* its open windows, if it runs */
+    Recent_Renew(after->folder);
+    SessionsView_Reload();           /* writes its taskbar menu again when it does not run */
     Icons_DeleteStale(after, icon);
 }
 
@@ -484,10 +504,13 @@ static void Refresh(BOOL rescanPackage)
     WCHAR selected[FOLDER_CCH] = L"";
     const Profile *p = SelectedProfile();
     BOOL hadClaude = g_manager.pkg.found, sameRows;
+    int i;
 
     if (p) StringCchCopyW(selected, ARRAYSIZE(selected), p->folder);
     if (rescanPackage) Claude_FindPackage(&g_manager.pkg);
     Profiles_Load(&fresh, &g_manager.pkg);
+    for (i = 0; i < fresh.count; i++)
+        if (!fresh.items[i].running) Settings_ApplyWaiting(&fresh.items[i]);
     if (rescanPackage) HealIcons(&fresh);
     sameRows = SameProfileRows(&fresh, &g_manager.profiles) && hadClaude == g_manager.pkg.found;
     g_manager.profiles = fresh;
@@ -559,7 +582,8 @@ static void FinishShellWork(void)
 
 typedef struct ProfileDialog {
     const Profile *existing;   /* NULL: a new profile */
-    const Profile *copyFrom;   /* new profile: whose settings it can start with */
+    ProfileList    others;     /* the profiles whose settings it can take */
+    int            source;     /* in `others`: the one offered, then chosen */
     WCHAR          name[LABEL_CCH];
     int            color;
     BOOL           openNow;
@@ -570,22 +594,6 @@ typedef struct ProfileDialog {
     int            previewColor;
     int            previewSize;
 } ProfileDialog;
-
-/* The "Copy settings from" check box: a long profile name is cut (with an
- * ellipsis) until the caption and the box's glyph fit the control. */
-static void SetCopyLabel(HWND checkBox, const WCHAR *name)
-{
-    WCHAR text[512];
-    RECT box;
-    SIZE need;
-    size_t keep;
-    GetClientRect(checkBox, &box);
-    for (keep = wcslen(name); ; keep = Localize_ShorterCut(name, keep)) {
-        Localize_FormatCutCaption(TR(L"Copy &settings from \x201C%s\x201D"), name, keep, text, ARRAYSIZE(text));
-        SetWindowTextW(checkBox, text);
-        if (keep <= 1 || !Theme_CheckBoxSize(checkBox, &need) || need.cx <= box.right - box.left) break;
-    }
-}
 
 static BOOL ValidateProfileDialog(HWND dialog, ProfileDialog *state, BOOL showError)
 {
@@ -662,8 +670,10 @@ static INT_PTR CALLBACK ProfileProc(HWND dialog, UINT message, WPARAM wp, LPARAM
         CheckDlgButton(dialog, IDC_P_OPEN, state->openNow ? BST_CHECKED : BST_UNCHECKED);
         /* A check box the dialog does not offer leaves no empty row (Theme_FitDialog closes it). */
         ShowWindow(GetDlgItem(dialog, IDC_P_OPEN), !state->existing && g_manager.pkg.found ? SW_SHOW : SW_HIDE);
-        if (!state->existing && state->copyFrom) SetCopyLabel(GetDlgItem(dialog, IDC_P_COPY), state->copyFrom->name);
-        else ShowWindow(GetDlgItem(dialog, IDC_P_COPY), SW_HIDE);
+        for (i = 0; i < state->others.count; i++) SendDlgItemMessageW(dialog, IDC_P_COPY_FROM, CB_ADDSTRING, 0, (LPARAM)state->others.items[i].name);
+        SendDlgItemMessageW(dialog, IDC_P_COPY_FROM, CB_SETCURSEL, (WPARAM)state->source, 0);
+        ShowWindow(GetDlgItem(dialog, IDC_P_COPY), state->others.count ? SW_SHOW : SW_HIDE);
+        ShowWindow(GetDlgItem(dialog, IDC_P_COPY_FROM), state->others.count ? SW_SHOW : SW_HIDE);
         ValidateProfileDialog(dialog, state, FALSE);
         UpdatePreview(dialog, state);
         SendDlgItemMessageW(dialog, IDC_P_NAME, EM_SETSEL, 0, -1);
@@ -683,13 +693,17 @@ static INT_PTR CALLBACK ProfileProc(HWND dialog, UINT message, WPARAM wp, LPARAM
         case IDC_P_COLOR:
             if (HIWORD(wp) == CBN_SELCHANGE) UpdatePreview(dialog, state);
             return TRUE;
+        case IDC_P_COPY_FROM:   /* choosing a profile is asking for its settings */
+            if (HIWORD(wp) == CBN_SELCHANGE) CheckDlgButton(dialog, IDC_P_COPY, BST_CHECKED);
+            return TRUE;
         case IDOK:
             if (!ValidateProfileDialog(dialog, state, TRUE)) return TRUE;
             i = (int)SendDlgItemMessageW(dialog, IDC_P_COLOR, CB_GETCURSEL, 0, 0);
             state->color = i >= 0 && i < PALETTE_SIZE ? i : 0;
             state->openNow = IsDlgButtonChecked(dialog, IDC_P_OPEN) == BST_CHECKED;
             state->startup = IsDlgButtonChecked(dialog, IDC_P_STARTUP) == BST_CHECKED;
-            state->copy = !state->existing && state->copyFrom && IsDlgButtonChecked(dialog, IDC_P_COPY) == BST_CHECKED;
+            state->source = (int)SendDlgItemMessageW(dialog, IDC_P_COPY_FROM, CB_GETCURSEL, 0, 0);
+            state->copy = state->source >= 0 && state->source < state->others.count && IsDlgButtonChecked(dialog, IDC_P_COPY) == BST_CHECKED;
             EndDialog(dialog, IDOK);
             return TRUE;
         case IDCANCEL:
@@ -706,10 +720,7 @@ static INT_PTR CALLBACK ProfileProc(HWND dialog, UINT message, WPARAM wp, LPARAM
         break;
 
     case WM_APP_FIT_NAMES:
-        if (state) {
-            if (!state->existing && state->copyFrom) SetCopyLabel(GetDlgItem(dialog, IDC_P_COPY), state->copyFrom->name);
-            UpdatePreview(dialog, state);
-        }
+        if (state) UpdatePreview(dialog, state);
         return TRUE;
 
     case WM_DESTROY:
@@ -842,7 +853,7 @@ static void OpenProfile(const Profile *profile)
         return;
     }
     hr = Launcher_Open(&g_manager.pkg, &p, NULL, NULL, &identity);
-    if (hr == CLAUDE_BEING_UPDATED && Launcher_Start(&p)) {
+    if (hr == CLAUDE_BEING_UPDATED && Launcher_Start(&p, NULL)) {
         Util_Log(L"%s opens once Claude is updated", p.folder);
         return;
     }
@@ -877,10 +888,20 @@ static void SetProfileStartup(const Profile *profile, BOOL enabled)
         Ui_Message(g_manager.dlg, MB_ICONWARNING, TR(L"The Windows sign-in setting of \x201C%s\x201D could not be changed."), profile->name);
 }
 
+/* Another profile's settings, taken now or once this one closes. */
+static void CopySettings(const Profile *from, const Profile *to)
+{
+    SettingsCopy copy = Settings_Copy(from, to);
+    if (copy == SETTINGS_WAIT)
+        Ui_Message(g_manager.dlg, MB_ICONINFORMATION, TR(L"\x201C%s\x201D is open: it takes these settings once it closes."), to->name);
+    else if (copy == SETTINGS_FAILED)
+        Ui_Message(g_manager.dlg, MB_ICONWARNING, TR(L"The settings of \x201C%s\x201D could not be copied."), from->name);
+}
+
 static void DoNew(void)
 {
     ProfileDialog dialog;
-    Profile source, created;
+    Profile created;
     WCHAR folder[FOLDER_CCH], error[256];
     int i;
     if (g_manager.profiles.count >= MAX_PROFILES) {
@@ -890,11 +911,10 @@ static void DoNew(void)
     ZeroMemory(&dialog, sizeof dialog);
     dialog.color = FreeColor();
     dialog.openNow = g_manager.pkg.found;
-    /* Settings come from the selected profile, else the default one. */
-    ZeroMemory(&source, sizeof source);
-    if (SelectedProfile()) source = *SelectedProfile();
-    else if ((i = Profiles_DefaultIndex(&g_manager.profiles)) >= 0) source = g_manager.profiles.items[i];
-    dialog.copyFrom = source.folder[0] ? &source : NULL;
+    /* The settings of the selected profile are offered, else the default one's. */
+    dialog.others = g_manager.profiles;
+    i = SelectedProfile() ? Profiles_Find(&dialog.others, SelectedProfile()->folder) : Profiles_DefaultIndex(&dialog.others);
+    dialog.source = max(i, 0);
     if (Ui_Dialog(g_manager.dlg, IDD_PROFILE, ProfileProc, (LPARAM)&dialog) != IDOK || StateChangesBlocked()) return;
     FinishShellWork();
     if (!Profiles_Create(dialog.name, dialog.color, folder, ARRAYSIZE(folder), error, ARRAYSIZE(error))) {
@@ -911,7 +931,7 @@ static void DoNew(void)
     SelectProfileRow(folder);
     ShowChanges();
     created = g_manager.profiles.items[i];
-    if (dialog.copy) Profiles_CopySettings(&source, &created);
+    if (dialog.copy) CopySettings(&dialog.others.items[dialog.source], &created);
     if (dialog.startup) SetProfileStartup(&created, TRUE);
     if (dialog.openNow && !StateChangesBlocked()) OpenProfile(&created);
 }
@@ -923,10 +943,14 @@ static void DoEdit(void)
     ProfileDialog dialog;
     WCHAR icon[MAX_PATH];
     BOOL atStartup;
+    int i;
     if (!selected) return;
     before = *selected;
     ZeroMemory(&dialog, sizeof dialog);
     dialog.existing = &before;
+    dialog.others = g_manager.profiles;
+    if ((i = Profiles_Find(&dialog.others, before.folder)) >= 0)
+        for (dialog.others.count--; i < dialog.others.count; i++) dialog.others.items[i] = dialog.others.items[i + 1];
     dialog.color = before.color;
     dialog.startup = atStartup = Shortcut_IsAtStartup(&before);
     if (Ui_Dialog(g_manager.dlg, IDD_PROFILE, ProfileProc, (LPARAM)&dialog) != IDOK || StateChangesBlocked()) return;
@@ -945,6 +969,7 @@ static void DoEdit(void)
         Icons_Ensure(&g_manager.pkg, &after, icon, ARRAYSIZE(icon)))
         ApplyBadge(&before, &after, icon);
     if (dialog.startup != atStartup) SetProfileStartup(&after, dialog.startup);
+    if (dialog.copy) CopySettings(&dialog.others.items[dialog.source], &after);
     g_manager.shortcutStateFolder[0] = 0;
     UpdateButtons();
 }
@@ -1186,10 +1211,10 @@ static void ArmOutsideKey(const OutsideKey *source, HKEY *key, HANDLE event)
 static DWORD WINAPI WatchOutside(void *param)
 {
     HWND dialog = (HWND)param;
-    HANDLE handles[ARRAYSIZE(kOutsideKeys) + 2], dirs = INVALID_HANDLE_VALUE;
-    HKEY keys[ARRAYSIZE(kOutsideKeys) + 2] = { 0 };
-    LONG changes[ARRAYSIZE(kOutsideKeys) + 2];
-    const OutsideKey *which[ARRAYSIZE(kOutsideKeys) + 2] = { 0 };
+    HANDLE handles[ARRAYSIZE(kOutsideKeys) + 3], dirs = INVALID_HANDLE_VALUE;
+    HKEY keys[ARRAYSIZE(kOutsideKeys) + 3] = { 0 };
+    LONG changes[ARRAYSIZE(kOutsideKeys) + 3];
+    const OutsideKey *which[ARRAYSIZE(kOutsideKeys) + 3] = { 0 };
     WCHAR appData[MAX_PATH];
     DWORD n = 0, i, k, signaled;
 
@@ -1203,6 +1228,11 @@ static DWORD WINAPI WatchOutside(void *param)
         changes[n] = kOutsideKeys[k].change;
         ArmOutsideKey(which[n], &keys[n], event);
         n++;
+    }
+    /* The list of packages changes before a new version can be found there. */
+    if (g_manager.claudeUpdated) {
+        handles[n] = g_manager.claudeUpdated;
+        changes[n++] = CHANGE_PACKAGES;
     }
     /* Profile folders sit directly in %APPDATA%. */
     if (Util_AppData(appData, ARRAYSIZE(appData)) &&
@@ -1232,7 +1262,7 @@ static DWORD WINAPI WatchOutside(void *param)
     for (i = 1; i < n; i++) {
         if (handles[i] == dirs) {
             FindCloseChangeNotification(dirs);
-        } else {
+        } else if (handles[i] != g_manager.claudeUpdated) {
             if (keys[i]) RegCloseKey(keys[i]);
             CloseHandle(handles[i]);
         }
@@ -1243,6 +1273,7 @@ static DWORD WINAPI WatchOutside(void *param)
 static void StartWatchingOutside(HWND dialog)
 {
     g_manager.outsideStop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_manager.claudeUpdated = ClaudeUpdate_Watch();
     if (g_manager.outsideStop) g_manager.outsideThread = CreateThread(NULL, 0, WatchOutside, dialog, 0, NULL);
 }
 
@@ -1255,7 +1286,8 @@ static void StopWatchingOutside(void)
         CloseHandle(g_manager.outsideThread);
     }
     if (g_manager.outsideStop) CloseHandle(g_manager.outsideStop);
-    g_manager.outsideThread = g_manager.outsideStop = NULL;
+    ClaudeUpdate_StopWatching();
+    g_manager.outsideThread = g_manager.outsideStop = g_manager.claudeUpdated = NULL;
 }
 
 static void DoSaveShortcut(void)
@@ -1427,6 +1459,7 @@ static void ShowUpdate(void)
 {
     WCHAR version[32], text[256];
     if (g_manager.updating || !Update_Available(version, ARRAYSIZE(version))) return;
+    Update_MarkTold(version, ARRAYSIZE(version));   /* no notification tells it again */
     StringCchPrintfW(text, ARRAYSIZE(text), TR(Theme_MainFooter(MAIN_FOOTER_AVAILABLE)), APP_VERSION_WSTR, version);
     SetTextIfChanged(IDC_ABOUT, text);
     EnableControl(IDC_UPDATE, TRUE);   /* an update that failed or was dropped turned it off */
@@ -1457,19 +1490,6 @@ static void ShowVersion(void)
     ShowUpdate();
 }
 
-static void SetColumnTitles(void)
-{
-    LVCOLUMNW column;
-    const WCHAR *title;
-    int i;
-    ZeroMemory(&column, sizeof column);
-    column.mask = LVCF_TEXT;
-    for (i = 0; (title = Theme_ProfileColumnTitle(i)) != NULL; i++) {
-        column.pszText = (LPWSTR)TR(title);
-        ListView_SetColumn(g_manager.list, i, &column);
-    }
-}
-
 static void DoLanguage(void)
 {
     HMENU menu;
@@ -1497,16 +1517,18 @@ static void DoLanguage(void)
     }
     Localize_Window(g_manager.dlg);
     Theme_Apply(g_manager.dlg);
-    SetColumnTitles();
+    Gui_TitleProfileColumns(g_manager.list);
     SetTextIfChanged(IDC_SESSIONS, SessionsButtonCaption(SessionsView_Shown()));
     /* The registry watch reloads the profiles after the write: only the texts change here. */
     UpdateRowsAndButtons();
     UpdateStatus();
     ShowVersion();
     ReflowMain();
-    SessionsView_Reload();
     /* What Windows shows of the program speaks the new language too, in
      * the background, once the window does. */
+    if (Localize_EffectiveLanguage() != languageBefore)
+        for (i = 0; i < g_manager.profiles.count; i++) Recent_Renew(g_manager.profiles.items[i].folder);
+    SessionsView_Reload();
     if (Localize_EffectiveLanguage() != languageBefore) {
         ShowChanges();
         StartLanguageWork();
@@ -1573,18 +1595,6 @@ static void SetIcons(HWND dialog)
     if (g_manager.smallIcon) DestroyIcon(g_manager.smallIcon);
     g_manager.bigIcon = big;
     g_manager.smallIcon = little;
-}
-
-static void AddColumns(void)
-{
-    LVCOLUMNW column;
-    int i;
-    ZeroMemory(&column, sizeof column);
-    column.mask = LVCF_WIDTH;
-    column.cx = FIRST_COLUMN_WIDTH;
-    for (i = 0; Theme_ProfileColumnTitle(i); i++) ListView_InsertColumn(g_manager.list, i, &column);
-    SetColumnTitles();
-    LayoutColumns();
 }
 
 static void LayoutMainControls(void)
@@ -1672,10 +1682,12 @@ static INT_PTR CALLBACK MainProc(HWND dialog, UINT message, WPARAM wp, LPARAM lp
         g_manager.groupColor = -1;
         SetIcons(dialog);
         ListView_SetExtendedListViewStyle(g_manager.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-        AddColumns();
+        Gui_TitleProfileColumns(g_manager.list);
+        LayoutColumns();
         Theme_SmoothView(g_manager.list);
         SessionsView_Init(dialog);
         Theme_SetStrong(GetDlgItem(dialog, IDC_SESSIONS));   /* it leads to the other view */
+        Theme_SetAccent(GetDlgItem(dialog, IDC_UPDATE));     /* it only shows when there is something new */
         Theme_Apply(dialog);
         Theme_RememberLayout(dialog);
         ShowVersion();
@@ -1697,7 +1709,11 @@ static INT_PTR CALLBACK MainProc(HWND dialog, UINT message, WPARAM wp, LPARAM lp
         } else if (lp == GUI_SET_UP_LINKS) {
             PostMessageW(dialog, WM_APP_SETUPLINKS, 0, 0);
         }
-        if (lp != GUI_UNINSTALL) Update_Check(dialog, WM_APP_UPDATE);
+        if (lp != GUI_UNINSTALL) {
+            SessionsView_KeepRecent();
+            Taskbar_WatchLost(&g_manager.profiles);
+            Update_Check(dialog, WM_APP_UPDATE);
+        }
         if (g_manager.readyEvent) SetEvent(g_manager.readyEvent);   /* a second launch can now find this window */
         SetFocus(g_manager.list);
         return FALSE;

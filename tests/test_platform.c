@@ -17,7 +17,9 @@
  */
 #include "../src/app.h"
 #include "../src/resource.h"
+#include <knownfolders.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <winhttp.h>
 #include <wintrust.h>
 #include <softpub.h>
@@ -381,7 +383,9 @@ static BOOL WINAPI FixtureHttpClose(HINTERNET handle)
 #define RELEASE_CACHE_KEY        REG_ROOT L"\\Update"
 #define RELEASE_TAG_VALUE        L"LatestRelease"
 #define RELEASE_CHECK_TIME_VALUE L"ReleaseCheckMinute"
+#define RELEASE_TOLD_VALUE       L"ToldRelease"
 static int g_cacheReadsElsewhere;
+static WCHAR g_toldRelease[32];   /* "": none */
 
 static BOOL IsReleaseCacheValue(HKEY root, const WCHAR *key, const WCHAR *value, const WCHAR *expected)
 {
@@ -393,8 +397,20 @@ static BOOL IsReleaseCacheValue(HKEY root, const WCHAR *key, const WCHAR *value,
 static BOOL FixtureCachedTag(HKEY root, const WCHAR *key, const WCHAR *value, WCHAR *out, size_t cch)
 {
     if (cch) out[0] = 0;
+    if (wcscmp(value, RELEASE_TOLD_VALUE) == 0)
+        return IsReleaseCacheValue(root, key, value, RELEASE_TOLD_VALUE) && g_toldRelease[0] && SUCCEEDED(StringCchCopyW(out, cch, g_toldRelease));
     return IsReleaseCacheValue(root, key, value, RELEASE_TAG_VALUE) && g_cachedReleaseTag &&
            SUCCEEDED(StringCchCopyW(out, cch, g_cachedReleaseTag));
+}
+
+static BOOL FixtureKeepTold(HKEY root, const WCHAR *key, const WCHAR *value, const WCHAR *data)
+{
+    return IsReleaseCacheValue(root, key, value, RELEASE_TOLD_VALUE) && SUCCEEDED(StringCchCopyW(g_toldRelease, ARRAYSIZE(g_toldRelease), data));
+}
+
+static BOOL FixtureWasTold(HKEY root, const WCHAR *key, const WCHAR *value)
+{
+    return IsReleaseCacheValue(root, key, value, RELEASE_TOLD_VALUE) && g_toldRelease[0];
 }
 
 static BOOL FixtureCachedCheckTime(HKEY root, const WCHAR *key, const WCHAR *value, DWORD *out)
@@ -620,11 +636,16 @@ static BOOL FixtureSpawn(const WCHAR *file, const WCHAR *args, DWORD *pid)
 #define GetTickCount64 FixtureUpdateClock
 #define Util_RegGetString FixtureCachedTag
 #define Util_RegGetDword FixtureCachedCheckTime
+#define Util_RegSetString FixtureKeepTold
+#define Util_RegValueExists FixtureWasTold
 #define Util_Log FixtureLog
 #define Util_Spawn FixtureSpawn
 #define Util_RegKeyExists FixtureStillInstalled
 #define AllowSetForegroundWindow FixtureAllowForeground
 #define Update_Check TestedUpdate_Check
+#define Update_CheckNow TestedUpdate_CheckNow
+#define Update_MarkTold TestedUpdate_MarkTold
+#define Update_WasTold TestedUpdate_WasTold
 #define Update_Available TestedUpdate_Available
 #define Update_Download TestedUpdate_Download
 #define Update_Run TestedUpdate_Run
@@ -667,7 +688,12 @@ static BOOL FixtureSpawn(const WCHAR *file, const WCHAR *args, DWORD *pid)
 #undef Util_Spawn
 #undef Util_RegKeyExists
 #undef AllowSetForegroundWindow
+#undef Util_RegSetString
+#undef Util_RegValueExists
 #undef Update_Check
+#undef Update_CheckNow
+#undef Update_MarkTold
+#undef Update_WasTold
 #undef Update_Available
 #undef Update_Download
 #undef Update_Run
@@ -751,6 +777,14 @@ static void CheckUpdateJobs(void)
     g_cachedReleaseTag = CACHED_RELEASE_TAG;
     Check("a newer release is offered as its version without the v",
           TestedUpdate_Available(version, ARRAYSIZE(version)) && wcscmp(version, L"99.0.0") == 0);
+    Check("a newer release is told once", !TestedUpdate_WasTold() && TestedUpdate_MarkTold(version, ARRAYSIZE(version)) && wcscmp(version, L"99.0.0") == 0 &&
+          TestedUpdate_WasTold() && !TestedUpdate_MarkTold(version, ARRAYSIZE(version)));
+    g_cachedReleaseTag = L"v99.0.1";
+    Check("the one after it is told too", TestedUpdate_MarkTold(version, ARRAYSIZE(version)) && wcscmp(version, L"99.0.1") == 0);
+    g_cachedReleaseTag = L"v" APP_VERSION_WSTR;
+    Check("the release this copy is tells nothing", !TestedUpdate_MarkTold(version, ARRAYSIZE(version)));
+    g_cachedReleaseTag = CACHED_RELEASE_TAG;
+    g_toldRelease[0] = 0;
     Check("the release check's tag and time are read where it keeps them, in REG_ROOT\\Update", g_cacheReadsElsewhere == 0);
 }
 
@@ -1063,7 +1097,8 @@ static BOOL FixtureRefuseDefaultProfile(const WCHAR *folder)
     return FALSE;
 }
 
-static void FixtureNoSettingsCopy(const Profile *from, const Profile *to) { (void)from; (void)to; }
+static SettingsCopy FixtureNoSettingsCopy(const Profile *from, const Profile *to) { (void)from; (void)to; return SETTINGS_FAILED; }
+static void FixtureNoWaitingSettings(const Profile *to) { (void)to; }
 
 static RemoveResult FixtureRefuseProfileRemoval(HWND owner, const Profile *profile)
 {
@@ -1104,6 +1139,7 @@ static HRESULT FixtureRefusePin(const ClaudePackage *package, const Profile *pro
 static void FixtureNoPinRefresh(const Profile *before, const Profile *after, const WCHAR *icon) { (void)before; (void)after; (void)icon; }
 static void FixtureNoPinRepair(void) { }
 static void FixtureNoWatcherRefresh(const Profile *profile, BOOL linksChanged) { (void)profile; (void)linksChanged; }
+static void FixtureNoLostWatcher(const ProfileList *list) { (void)list; }
 static void FixtureKeepIcons(const Profile *profile, const WCHAR *keep) { (void)profile; (void)keep; }
 static void FixtureKeepShortcuts(const Profile *profile) { (void)profile; }
 static void FixtureNoReleaseCheck(HWND notify, UINT message) { (void)notify; (void)message; }
@@ -1112,7 +1148,44 @@ static void FixtureNoRepair(void) { }
 static void FixtureNoUninstallEnd(void) { }
 static void FixtureNoTrayChange(const ClaudePackage *package, const Profile *profile) { (void)package; (void)profile; }
 static void FixtureNoTrayGiveBack(const ClaudePackage *package, DWORD pid) { (void)package; (void)pid; }
-static void FixtureNoShortcutNotice(const WCHAR *lnk) { (void)lnk; }
+
+/* What the shell is told of the profile's shortcuts. */
+typedef struct ShortcutNotice {
+    LONG event;
+    WCHAR before[MAX_PATH], now[MAX_PATH];
+} ShortcutNotice;
+
+static ShortcutNotice g_shortcutNotices[8];
+static int g_shortcutNoticeCount;
+
+static void STDAPICALLTYPE FixtureShortcutNotice(LONG event, UINT flags, LPCVOID first, LPCVOID second)
+{
+    ShortcutNotice *notice = &g_shortcutNotices[g_shortcutNoticeCount];
+    if (g_shortcutNoticeCount == (int)ARRAYSIZE(g_shortcutNotices) || (flags & SHCNF_TYPE) != SHCNF_PATHW) return;
+    g_shortcutNoticeCount++;
+    notice->event = event;
+    StringCchCopyW(notice->before, MAX_PATH, (const WCHAR *)first);
+    StringCchCopyW(notice->now, MAX_PATH, second ? (const WCHAR *)second : L"");
+}
+
+/* The profile's shortcuts, all with its ID: on the desktop one named after
+ * it and one with a name of the user's, and one the button never shows. */
+#define NAMED_NOW    L"\\Claude (Fixture 7f3a new).lnk"
+#define NAMED_BEFORE L"\\Claude (Fixture 7f3a old).lnk"
+#define NAMED_ALONE  L"\\Fixture 7f3a of mine.lnk"
+
+static DWORD FixtureProfileShortcuts(const WCHAR *folder, WCHAR (*paths)[MAX_PATH], DWORD capacity)
+{
+    WCHAR desktop[MAX_PATH];
+    (void)folder;
+    if (capacity < 3 || !Util_KnownFolder(&FOLDERID_Desktop, desktop, ARRAYSIZE(desktop))) return 0;
+    StringCchPrintfW(paths[0], MAX_PATH, L"%s" NAMED_NOW, desktop);
+    StringCchPrintfW(paths[1], MAX_PATH, L"%s" NAMED_ALONE, desktop);
+    StringCchCopyW(paths[2], MAX_PATH, L"C:\\Fixture 7f3a" NAMED_NOW);
+    return 3;
+}
+
+static BOOL FixtureShortcutHasAppId(const WCHAR *path, const WCHAR *aumid) { (void)path; (void)aumid; return TRUE; }
 
 static BOOL FixtureNoIcon(const ClaudePackage *package, const Profile *profile, WCHAR *out, size_t cch)
 {
@@ -1301,14 +1374,14 @@ static RegistrationFailure g_registrationFailure;
 static int g_copies, g_retryPauses, g_watcherStops, g_watchedProfileRestarts, g_otherProfileRestarts, g_registrations;
 static int g_installMessages, g_movesAside, g_movesBack;
 static BOOL g_windowsTooOld, g_refuseWatcherStop, g_stopGaveBack, g_profileStillRunning = TRUE, g_profileStartsWhileStopping;
-static BOOL g_profileFolderIsLink;
+static BOOL g_profileFolderIsLink, g_listMissesRunning, g_newWatcherNeverComes;
 
 /* What the uninstall removed, by the order it removed it in (0: not removed). */
 typedef struct UninstallSteps {
-    int handler, notifications, pins, shortcuts, managerLink, uninstallKey, rootKey, download;
+    int handler, notice, notifications, pins, shortcuts, managerLink, uninstallKey, rootKey, firstMenu, download;
 } UninstallSteps;
 static UninstallSteps g_removedAt;
-static int g_uninstallStep, g_emptyFolderRemovals, g_downloadRemovals, g_handlerRemovals;
+static int g_uninstallStep, g_emptyFolderRemovals, g_downloadRemovals, g_handlerRemovals, g_menusForgotten, g_noticesCleared;
 static BOOL g_everyProfileShortcutRemoved;
 
 static void ReleaseStagedCopy(void)
@@ -1442,6 +1515,7 @@ static BOOL WINAPI FixtureRenameOpenFile(HANDLE file, FILE_INFO_BY_HANDLE_CLASS 
  * which closing leaves alone. g_cleanupBreakawayRefused: the job this process
  * runs in does not let a child leave it. */
 static int g_cleanupAttempts, g_cleanupStarts;
+static BOOL g_cleanupWaits;   /* its input is a pipe still open: it reads until this process ends */
 static DWORD g_cleanupFlags;
 static BOOL g_cleanupBreakawayRefused;
 static WCHAR g_cleanupCommand[4096];
@@ -1450,8 +1524,10 @@ static BOOL WINAPI FixtureCleanupProcess(LPCWSTR application, LPWSTR commandLine
                                          LPSECURITY_ATTRIBUTES threadSecurity, BOOL inherit, DWORD flags, LPVOID environment,
                                          LPCWSTR directory, LPSTARTUPINFOW startup, LPPROCESS_INFORMATION process)
 {
-    (void)application; (void)processSecurity; (void)threadSecurity; (void)inherit; (void)environment; (void)directory; (void)startup;
+    DWORD waiting = 1;
+    (void)application; (void)processSecurity; (void)threadSecurity; (void)environment; (void)directory;
     g_cleanupAttempts++;
+    g_cleanupWaits = inherit && (startup->dwFlags & STARTF_USESTDHANDLES) && PeekNamedPipe(startup->hStdInput, NULL, 0, NULL, &waiting, NULL) && !waiting;
     if (g_cleanupBreakawayRefused && (flags & CREATE_BREAKAWAY_FROM_JOB)) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
@@ -1591,7 +1667,7 @@ static void FixtureInstallProfiles(ProfileList *list, const ClaudePackage *packa
         StringCchCopyW(profile->folder, ARRAYSIZE(profile->folder), kFolders[i]);
         StringCchCopyW(profile->name, ARRAYSIZE(profile->name), kFolders[i] + wcslen(PROFILE_PREFIX));
         JoinPath(g_root, kFolders[i], profile->dataDir, ARRAYSIZE(profile->dataDir));
-        profile->running = !Core_EqualsI(kFolders[i], CLOSED_PROFILE);
+        profile->running = !g_listMissesRunning && !Core_EqualsI(kFolders[i], CLOSED_PROFILE);
     }
 }
 
@@ -1613,6 +1689,13 @@ static BOOL FixtureProfileRunning(const Profile *profile)
     return g_profileStillRunning;
 }
 
+static BOOL FixtureInstalledClaude(ClaudePackage *package)
+{
+    ZeroMemory(package, sizeof *package);
+    package->found = TRUE;
+    return TRUE;
+}
+
 static BOOL FixtureProfileWatched(const Profile *profile)
 {
     return Core_EqualsI(profile->folder, WATCHED_PROFILE);
@@ -1626,10 +1709,11 @@ static BOOL FixtureStopWatchersForInstall(BOOL giveBack)
     return !g_refuseWatcherStop;
 }
 
-static void FixtureRestartWatcher(const Profile *profile)
+static BOOL FixtureRestartWatcher(const Profile *profile)
 {
     if (Core_EqualsI(profile->folder, WATCHED_PROFILE)) g_watchedProfileRestarts++;
     else g_otherProfileRestarts++;
+    return !g_newWatcherNeverComes;
 }
 
 static BOOL FixtureRegisterHandler(const WCHAR *exe)
@@ -1681,6 +1765,39 @@ static void FixtureRemoveDownload(void)
 {
     g_downloadRemovals++;
     g_removedAt.download = ++g_uninstallStep;
+}
+
+/* The lock that keeps installs apart. */
+#define INSTALL_LOCK_STAND_IN ((HANDLE)(INT_PTR)0x91)
+static BOOL g_installLockRefused;
+static int g_installLocks, g_installUnlocks, g_copiesAtLock, g_restartsAtUnlock;
+
+static HANDLE FixtureInstallLock(const WCHAR *name, DWORD milliseconds)
+{
+    (void)name; (void)milliseconds;
+    g_installLocks++;
+    g_copiesAtLock = g_copies + g_watcherStops + g_managerCloseRequests;
+    return g_installLockRefused ? NULL : INSTALL_LOCK_STAND_IN;
+}
+
+static void FixtureInstallUnlock(HANDLE lock)
+{
+    if (lock != INSTALL_LOCK_STAND_IN) return;
+    g_installUnlocks++;
+    g_restartsAtUnlock = g_watchedProfileRestarts;
+}
+
+static void FixtureClearNotice(void)
+{
+    g_noticesCleared++;
+    g_removedAt.notice = ++g_uninstallStep;
+}
+
+/* A profile's taskbar menu. */
+static void FixtureForgetMenu(const WCHAR *folder)
+{
+    (void)folder;
+    if (!g_menusForgotten++) g_removedAt.firstMenu = ++g_uninstallStep;
 }
 
 static BOOL WINAPI FixtureEmptyFolderRemoval(LPCWSTR path)
@@ -1753,6 +1870,8 @@ static void FixtureLanguagePinRefresh(const ProfileList *list, const WCHAR *cons
 #define Util_InstallDir FixtureInstallDir
 #define Util_StateDir FixtureUninstallStateDir
 #define Util_Spawn FixtureInstallSpawn
+#define Util_Lock FixtureInstallLock
+#define Util_Unlock FixtureInstallUnlock
 #define AllowSetForegroundWindow FixtureAllowForeground
 #define Util_Log FixtureLog
 #define Util_RegGetString FixtureNoRegistryString
@@ -1765,9 +1884,10 @@ static void FixtureLanguagePinRefresh(const ProfileList *list, const WCHAR *cons
 #define Profiles_IsLinked FixtureProfileFolderIsLink
 #define Profiles_RecycleData FixtureRecycleProfileData
 #define Claude_IsRunning FixtureProfileRunning
+#define Claude_FindPackage FixtureInstalledClaude
 #define Taskbar_IsWatched FixtureProfileWatched
 #define Taskbar_StopWatchers FixtureStopWatchersForInstall
-#define Taskbar_Watch FixtureRestartWatcher
+#define Taskbar_WatchNow FixtureRestartWatcher
 #define Handler_Register FixtureRegisterHandler
 #define Handler_Unregister FixtureUnregisterHandler
 #define Notify_Register FixtureRegisterNotifications
@@ -1778,6 +1898,8 @@ static void FixtureLanguagePinRefresh(const ProfileList *list, const WCHAR *cons
 #define Shortcut_RestoreManagerLink FixtureRestoreManagerLink
 #define Shortcut_RemoveManagerLink FixtureRemoveManagerLink
 #define Update_RemoveDownload FixtureRemoveDownload
+#define Recent_Forget FixtureForgetMenu
+#define Announce_Clear FixtureClearNotice
 #define Update_DownloadPath FixtureDownloadPath
 #define SessionStore_LoadPending FixtureWaitingChanges
 #define Ui_Ask FixtureAskUninstall
@@ -1809,6 +1931,8 @@ static void FixtureLanguagePinRefresh(const ProfileList *list, const WCHAR *cons
 #undef Util_InstallDir
 #undef Util_StateDir
 #undef Util_Spawn
+#undef Util_Lock
+#undef Util_Unlock
 #undef AllowSetForegroundWindow
 #undef Util_Log
 #undef Util_RegGetString
@@ -1821,9 +1945,10 @@ static void FixtureLanguagePinRefresh(const ProfileList *list, const WCHAR *cons
 #undef Profiles_IsLinked
 #undef Profiles_RecycleData
 #undef Claude_IsRunning
+#undef Claude_FindPackage
 #undef Taskbar_IsWatched
 #undef Taskbar_StopWatchers
-#undef Taskbar_Watch
+#undef Taskbar_WatchNow
 #undef Handler_Register
 #undef Handler_Unregister
 #undef Notify_Register
@@ -1834,6 +1959,8 @@ static void FixtureLanguagePinRefresh(const ProfileList *list, const WCHAR *cons
 #undef Shortcut_RestoreManagerLink
 #undef Shortcut_RemoveManagerLink
 #undef Update_RemoveDownload
+#undef Recent_Forget
+#undef Announce_Clear
 #undef Update_DownloadPath
 #undef SessionStore_LoadPending
 #undef Ui_Ask
@@ -1855,12 +1982,14 @@ static void ResetInstallRecords(void)
     g_stopGaveBack = FALSE;
     g_stagedCopyPath[0] = g_registeredInstallPath[0] = 0;
     ZeroMemory(&g_removedAt, sizeof g_removedAt);
-    g_uninstallStep = g_emptyFolderRemovals = g_downloadRemovals = g_handlerRemovals = 0;
+    g_uninstallStep = g_emptyFolderRemovals = g_downloadRemovals = g_handlerRemovals = g_menusForgotten = 0;
     g_everyProfileShortcutRemoved = FALSE;
     g_managerCloseRequests = g_managerWaits = 0;
+    g_installLocks = g_installUnlocks = g_copiesAtLock = g_restartsAtUnlock = 0;
     g_managerWaitLimit = g_managerWaitResult = 0;
     if (g_managerProcessStandIn) ResetEvent(g_managerProcessStandIn);
     g_cleanupAttempts = g_cleanupStarts = 0;
+    g_cleanupWaits = FALSE;
     g_cleanupFlags = 0;
     g_cleanupCommand[0] = 0;
     g_installSpawns = g_foregroundGrants = 0;
@@ -1961,6 +2090,13 @@ static void CheckAtomicInstall(void)
     Check("a failed copy gives the running profile its stopped watcher back",
           g_watcherStops == 1 && g_watchedProfileRestarts == 1 && g_otherProfileRestarts == 0);
     Check("a failed copy registers nothing", g_registrations == 0);
+    Check("an install keeps another one waiting, from before its first change until the watchers are back",
+          g_installLocks == 1 && g_copiesAtLock == 0 && g_installUnlocks == 1 && g_restartsAtUnlock == 1);
+    ResetInstallRecords();
+    g_installLockRefused = TRUE;
+    TestedInstall_Run(FALSE);
+    Check("...and goes on when the other one never ends", g_copies == INSTALL_ATTEMPTS && g_watchedProfileRestarts == 1 && g_installUnlocks == 0);
+    g_installLockRefused = FALSE;
     ResetInstallRecords();
     g_managerOpen = TRUE;
     TestedInstall_Run(FALSE);
@@ -1987,7 +2123,9 @@ static void CheckAtomicInstall(void)
         return;
     ResetInstallRecords();
     g_stagedCopy = STAGED_COPY_WRITTEN;
+    g_languageShortcutPasses = g_languagePinPasses = 0;
     Check("a successful install is reported without a message", TestedInstall_Run(FALSE) && g_installMessages == 0);
+    Check("an install over an older copy brings the profiles' shortcuts and pins up to date", g_languageShortcutPasses == 1 && g_languagePinPasses == 1);
     Check("the new copy is written next to the installed exe as .new", Core_PathEquals(g_stagedCopyPath, staged));
     Check("the new copy takes the installed exe's name", FileHolds(g_installExe, NEW_IMAGE));
     Check("an install leaves no .new or .old behind", CountInstallFiles(STAGED_SUFFIX) == 0 && CountInstallFiles(ASIDE_SUFFIX) == 0);
@@ -2100,6 +2238,15 @@ static void CheckInstallRegistration(void)
     Check("a profile closed during the install gets no watcher",
           TestedInstall_Run(FALSE) && g_watcherStops == 1 && g_watchedProfileRestarts == 0);
     g_profileStillRunning = TRUE;
+    ResetInstallRecords();
+    g_listMissesRunning = TRUE;
+    Check("a watcher that was stopped is started again even when the list had not seen its Claude",
+          TestedInstall_Run(FALSE) && g_watcherStops == 1 && g_watchedProfileRestarts == 1 && g_otherProfileRestarts == 0);
+    g_listMissesRunning = FALSE;
+    ResetInstallRecords();
+    g_newWatcherNeverComes = TRUE;
+    Check("an install goes on without a watcher that does not come back", TestedInstall_Run(FALSE) && g_watchedProfileRestarts == 1);
+    g_newWatcherNeverComes = FALSE;
 }
 
 /* Install_Run(TRUE): the manager the user installed starts at once. */
@@ -2185,6 +2332,10 @@ static void CheckUninstall(void)
           g_removedAt.uninstallKey && g_removedAt.rootKey);
     Check("the update download goes after REG_ROOT, so that a download ending meanwhile deletes itself",
           g_downloadRemovals == 1 && g_removedAt.download > g_removedAt.rootKey);
+    Check("so does every profile's taskbar menu, which nothing then writes again",
+          g_menusForgotten == list.count && g_removedAt.firstMenu > g_removedAt.rootKey);
+    Check("the notice of a new version goes while the program still has its shortcut and its identity",
+          g_removedAt.notice && g_removedAt.notice < g_removedAt.notifications && g_removedAt.notice < g_removedAt.shortcuts);
     Check("the manager's shortcut and the state folder stay until the uninstall ends: a line logged meanwhile would make it again",
           !g_removedAt.managerLink && Util_DirExists(g_uninstallStateDir));
     TestedInstall_FinishUninstall();
@@ -2253,47 +2404,64 @@ static BOOL CommandRemoves(const WCHAR *command, const WCHAR *verb, const WCHAR 
     return SUCCEEDED(StringCchPrintfW(expected, ARRAYSIZE(expected), L"%s \"%s\"", verb, path)) && wcsstr(command, expected) != NULL;
 }
 
+/* The end of an uninstall by the installed copy, made for it; `aside` gets
+ * where the exe went, for the cleanup to delete. */
+static BOOL FinishUninstallOf(WCHAR *aside, size_t cch)
+{
+    WCHAR temp[MAX_PATH];
+    BOOL made = (Util_DirExists(g_installDir) || CreateDirectoryW(g_installDir, NULL)) && WriteFixtureFile(g_installExe, NEW_IMAGE) &&
+                GetTempPathW(ARRAYSIZE(temp), temp) && SUCCEEDED(StringCchPrintfW(aside, cch, L"%s" APP_EXE L".%lu.old", temp, GetCurrentProcessId()));
+    if (!Prepared("make the installed copy of an uninstall", made)) return FALSE;
+    ResetInstallRecords();
+    TestedInstall_FinishUninstall();
+    return TRUE;
+}
+
 /* What an uninstall run from the installed copy leaves to a hidden cmd once
  * it has exited. cmd expands a % even inside quotes: no such path is given. */
 static void CheckCleanupAfterExit(void)
 {
-    WCHAR stateDir[MAX_PATH], installDir[MAX_PATH];
-    if (!Prepared("make a private state folder",
-                  JoinPath(g_root, L"cleanup-state", stateDir, ARRAYSIZE(stateDir)) && CreateDirectoryW(stateDir, NULL)))
+    WCHAR stateDir[MAX_PATH], aside[MAX_PATH], held[MAX_PATH];
+    HANDLE icon;
+    if (!Prepared("make a private state folder with an icon still shown",
+                  JoinPath(g_root, L"cleanup-state", stateDir, ARRAYSIZE(stateDir)) && CreateDirectoryW(stateDir, NULL) &&
+                  JoinPath(stateDir, L"held.ico", held, ARRAYSIZE(held)) && WriteFixtureFile(held, "icon")))
         return;
     StringCchCopyW(g_uninstallStateDir, ARRAYSIZE(g_uninstallStateDir), stateDir);
-    StringCchCopyW(installDir, ARRAYSIZE(installDir), g_installDir);
     g_installSource = g_installExe;
-    ResetInstallRecords();
-    TestedInstall_FinishUninstall();
-    Check("the end of an uninstall from the installed copy starts one hidden cleanup, which waits for this process to exit",
-          g_cleanupStarts == 1 && (g_cleanupFlags & CREATE_NO_WINDOW) && wcsstr(g_cleanupCommand, L"ping.exe\" -n ") != NULL);
-    Check("the cleanup's cmd runs no AutoRun command and expands no !, whatever the registry says",
-          wcsstr(g_cleanupCommand, L"cmd.exe\" /d /v:off /s /c \"") != NULL);
-    Check("the cleanup removes the install folder, the state folder and the update download",
-          CommandRemoves(g_cleanupCommand, L"rd /s /q", installDir) && CommandRemoves(g_cleanupCommand, L"rd /s /q", stateDir) &&
-          CommandRemoves(g_cleanupCommand, L"del /f /q", g_downloadFile));
-    Check("the cleanup leaves the job this process runs in", (g_cleanupFlags & CREATE_BREAKAWAY_FROM_JOB) != 0);
-    ResetInstallRecords();
+    icon = CreateFileW(held, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (FinishUninstallOf(aside, ARRAYSIZE(aside))) {
+        Check("the end of an uninstall from the installed copy removes the install folder at once", !Util_DirExists(g_installDir) && Util_FileExists(aside));
+        Check("it starts one hidden cleanup, which reads until this process exits", g_cleanupStarts == 1 && g_cleanupWaits &&
+              (g_cleanupFlags & CREATE_NO_WINDOW) && wcsstr(g_cleanupCommand, L"\"set /p end= & ") != NULL);
+        Check("the cleanup's cmd runs no AutoRun command and expands no !, whatever the registry says",
+              wcsstr(g_cleanupCommand, L"cmd.exe\" /d /v:off /s /c \"") != NULL);
+        Check("the cleanup removes the exe that ran, the state folder still in use and the update download",
+              CommandRemoves(g_cleanupCommand, L"del /f /q", aside) && CommandRemoves(g_cleanupCommand, L"rd /s /q", stateDir) &&
+              CommandRemoves(g_cleanupCommand, L"del /f /q", g_downloadFile));
+        Check("what is installed again meanwhile is left", wcsstr(g_cleanupCommand, g_installDir) == NULL);
+        Check("the cleanup leaves the job this process runs in", (g_cleanupFlags & CREATE_BREAKAWAY_FROM_JOB) != 0);
+        DeleteFileW(aside);
+    }
+    if (icon != INVALID_HANDLE_VALUE) CloseHandle(icon);
     g_cleanupBreakawayRefused = TRUE;
-    TestedInstall_FinishUninstall();
+    if (FinishUninstallOf(aside, ARRAYSIZE(aside)))
+        Check("a job that keeps its children still gets the cleanup started, in the job",
+              g_cleanupAttempts == 2 && g_cleanupStarts == 1 && g_cleanupFlags == CREATE_NO_WINDOW && DeleteFileW(aside));
     g_cleanupBreakawayRefused = FALSE;
-    Check("a job that keeps its children still gets the cleanup started, in the job",
-          g_cleanupAttempts == 2 && g_cleanupStarts == 1 && g_cleanupFlags == CREATE_NO_WINDOW);
-    if (Prepared("make a state folder path holding a %",
-                 JoinPath(g_root, L"state%TEMP%", g_uninstallStateDir, ARRAYSIZE(g_uninstallStateDir)))) {
-        ResetInstallRecords();
-        TestedInstall_FinishUninstall();
-        Check("a state folder whose path holds a % is left out of the cleanup, the rest is not",
-              g_cleanupStarts == 1 && wcsstr(g_cleanupCommand, L"%TEMP%") == NULL &&
-              CommandRemoves(g_cleanupCommand, L"rd /s /q", installDir));
+    Check("a state folder already gone is left out of the cleanup", !Util_DirExists(stateDir) && wcsstr(g_cleanupCommand, stateDir) == NULL);
+    if (Prepared("make a state folder whose path holds a %, still in use",
+                 JoinPath(g_root, L"state%TEMP%", g_uninstallStateDir, ARRAYSIZE(g_uninstallStateDir)) && CreateDirectoryW(g_uninstallStateDir, NULL) &&
+                 JoinPath(g_uninstallStateDir, L"held.ico", held, ARRAYSIZE(held)) && WriteFixtureFile(held, "icon"))) {
+        icon = CreateFileW(held, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (FinishUninstallOf(aside, ARRAYSIZE(aside)))
+            Check("a folder whose path holds a % is never given to cmd, the rest is",
+                  g_cleanupStarts == 1 && wcsstr(g_cleanupCommand, L"%TEMP%") == NULL && CommandRemoves(g_cleanupCommand, L"del /f /q", aside) && DeleteFileW(aside));
+        if (icon != INVALID_HANDLE_VALUE) CloseHandle(icon);
+        DeleteFileW(held);
+        RemoveDirectoryW(g_uninstallStateDir);
     }
-    if (Prepared("make an install folder path holding a %", JoinPath(g_root, L"install%TEMP%", g_installDir, ARRAYSIZE(g_installDir)))) {
-        ResetInstallRecords();
-        TestedInstall_FinishUninstall();
-        Check("an install folder whose path holds a % is never given to cmd", g_cleanupAttempts == 0);
-    }
-    StringCchCopyW(g_installDir, ARRAYSIZE(g_installDir), installDir);
+    Prepared("the install folder is there for what follows", CreateDirectoryW(g_installDir, NULL) && WriteFixtureFile(g_installExe, ORIGINAL_IMAGE));
     g_installSource = g_installSourceFixture;
     g_uninstallStateDir[0] = 0;
 }
@@ -2516,13 +2684,30 @@ static HWND WINAPI FixtureFindWatcher(LPCWSTR className, LPCWSTR title)
  * one, which the g_packageLooksBeforeUpdate first looks do not find yet. */
 #define RAN_PACKAGE         L"Claude_1.0.0.0_x64__fixture"
 #define UPDATED_PACKAGE     L"Claude_2.0.0.0_x64__fixture"
-#define PACKAGE_LIST_KEY    ((HKEY)(INT_PTR)0x71)
 #define REOPENED_CLAUDE_PID 5432
-static BOOL g_closedForUpdate, g_packageListUnavailable, g_packageListChangesAtOnce, g_appsFolderChangesBeforeUpdate;
-static HANDLE g_appsFolderChange;   /* taskbar.c's g_appsChanged, set by its window when the Apps folder changes */
-static int g_packageLooks, g_packageLooksBeforeUpdate, g_packageListOpenKeys, g_packageListArms, g_reopenLaunches;
-static int g_reopensRefused;   /* so many starts come before the new package can be started */
+static BOOL g_closedForUpdate, g_updatesGoOn;   /* g_updatesGoOn: an update ends after each look or start that came too early */
+static HANDLE g_updateEnded;                    /* the event set each time Windows ends an update of Claude */
+static int g_packageLooks, g_packageLooksBeforeUpdate, g_reopenLaunches, g_updateWatches;
+static int g_startHolds, g_startReleases, g_launchesBeforeRelease;
+static int g_reopensRefused;                    /* so many starts come before the update has ended */
 static HRESULT g_reopenLaunchResult;
+
+static HANDLE FixtureWatchUpdates(void)
+{
+    g_updateWatches++;
+    return g_updateEnded;
+}
+
+static void FixtureHoldStarts(void)
+{
+    g_startHolds++;
+}
+
+static void FixtureReleaseStarts(void)
+{
+    g_startReleases++;
+    g_launchesBeforeRelease = g_reopenLaunches;
+}
 
 static BOOL FixtureClosedForUpdate(const ClaudePackage *package, const Profile *profile)
 {
@@ -2537,8 +2722,7 @@ static BOOL FixtureInstalledPackage(ClaudePackage *package)
     package->found = TRUE;
     StringCchCopyW(package->fullName, ARRAYSIZE(package->fullName), updated ? UPDATED_PACKAGE : RAN_PACKAGE);
     StringCchCopyW(package->version, ARRAYSIZE(package->version), updated ? L"2.0.0.0" : L"1.0.0.0");
-    /* The Apps folder changes while the new package installs. */
-    if (!updated && g_appsFolderChangesBeforeUpdate) SetEvent(g_appsFolderChange);
+    if (!updated && g_updatesGoOn) SetEvent(g_updateEnded);
     return TRUE;
 }
 
@@ -2546,35 +2730,31 @@ static HRESULT FixtureReopenLaunch(const ClaudePackage *package, const Profile *
 {
     (void)package; (void)profile; (void)url;
     g_reopenLaunches++;
-    if (g_reopensRefused && g_reopensRefused--) return CLAUDE_BEING_UPDATED;
+    if (g_reopensRefused && g_reopensRefused--) {
+        if (g_updatesGoOn) SetEvent(g_updateEnded);
+        return CLAUDE_BEING_UPDATED;
+    }
     if (pid) *pid = REOPENED_CLAUDE_PID;
     if (identity) *identity = TRUE;
     return g_reopenLaunchResult;
 }
 
-static LSTATUS WINAPI FixturePackageListOpen(HKEY root, LPCWSTR path, DWORD options, REGSAM access, PHKEY key)
+/* The user's own snap groups are not read. */
+static LSTATUS WINAPI FixtureNoSnapGroups(HKEY root, LPCWSTR path, DWORD options, REGSAM access, PHKEY key)
 {
-    (void)root; (void)options;
-    if (g_packageListUnavailable || wcscmp(path, REG_PACKAGES) != 0 || !(access & KEY_NOTIFY)) return ERROR_ACCESS_DENIED;
-    g_packageListOpenKeys++;
-    *key = PACKAGE_LIST_KEY;
-    return ERROR_SUCCESS;
+    (void)root; (void)path; (void)options; (void)access; (void)key;
+    return ERROR_FILE_NOT_FOUND;
 }
 
-/* g_packageListChangesAtOnce: each wait for a change sees one at once. */
-static LSTATUS WINAPI FixturePackageListNotify(HKEY key, BOOL subtree, DWORD filter, HANDLE event, BOOL asynchronous)
-{
-    (void)subtree; (void)filter; (void)asynchronous;
-    if (key != PACKAGE_LIST_KEY) return ERROR_INVALID_HANDLE;
-    g_packageListArms++;
-    if (g_packageListChangesAtOnce) SetEvent(event);
-    return ERROR_SUCCESS;
-}
+/* No watcher is ever started: the program installed here has the user's. */
+static int g_watcherStarts;
+static WCHAR g_watcherArguments[FOLDER_CCH + 32];
 
-static LSTATUS WINAPI FixturePackageListClose(HKEY key)
+static BOOL FixtureRefuseWatcher(const WCHAR *exe, const WCHAR *args, DWORD *pid)
 {
-    if (key == PACKAGE_LIST_KEY) g_packageListOpenKeys--;
-    return ERROR_SUCCESS;
+    g_watcherStarts++;
+    StringCchCopyW(g_watcherArguments, ARRAYSIZE(g_watcherArguments), args);
+    return FixtureRefuseSpawn(exe, args, pid);
 }
 
 #define OpenEventW FixtureOpenStopEvent
@@ -2592,21 +2772,26 @@ static LSTATUS WINAPI FixturePackageListClose(HKEY key)
 #define SetWinEventHook FixtureSetCreationHook
 #define UnhookWinEvent FixtureRemoveCreationHook
 #define FindWindowW FixtureFindWatcher
-#define RegOpenKeyExW FixturePackageListOpen
-#define RegNotifyChangeKeyValue FixturePackageListNotify
-#define RegCloseKey FixturePackageListClose
+#define RegOpenKeyExW FixtureNoSnapGroups
 #define Profiles_Load FixtureWaitProfiles
 #define Claude_ClosedForUpdate FixtureClosedForUpdate
 #define Claude_FindPackage FixtureInstalledPackage
 #define Claude_Launch FixtureReopenLaunch
+#define ClaudeUpdate_Watch FixtureWatchUpdates
+#define ClaudeUpdate_HoldStarts FixtureHoldStarts
+#define ClaudeUpdate_ReleaseStarts FixtureReleaseStarts
 #define Util_Log FixtureLog
-#define Util_Spawn FixtureRefuseSpawn
+#define Util_Spawn FixtureRefuseWatcher
 #define Icons_Ensure FixtureNoIcon
 #define Tray_Apply FixtureNoTrayChange
 #define Tray_GiveBack FixtureNoTrayGiveBack
-#define TaskbarPin_TellShortcutChanged FixtureNoShortcutNotice
+#define SHChangeNotify FixtureShortcutNotice
+#define Shortcut_ListOurs FixtureProfileShortcuts
+#define Shortcut_HasAppId FixtureShortcutHasAppId
 #define Taskbar_IsWatched TestedTaskbar_IsWatched
 #define Taskbar_Watch TestedTaskbar_Watch
+#define Taskbar_WatchNow TestedTaskbar_WatchNow
+#define Taskbar_WatchLost TestedTaskbar_WatchLost
 #define Taskbar_Refresh TestedTaskbar_Refresh
 #define Taskbar_StopWatchers TestedTaskbar_StopWatchers
 #define Taskbar_WatchRun TestedTaskbar_WatchRun
@@ -2640,20 +2825,25 @@ static LSTATUS WINAPI FixturePackageListClose(HKEY key)
 #undef UnhookWinEvent
 #undef FindWindowW
 #undef RegOpenKeyExW
-#undef RegNotifyChangeKeyValue
-#undef RegCloseKey
 #undef Profiles_Load
 #undef Claude_ClosedForUpdate
 #undef Claude_FindPackage
 #undef Claude_Launch
+#undef ClaudeUpdate_Watch
+#undef ClaudeUpdate_HoldStarts
+#undef ClaudeUpdate_ReleaseStarts
 #undef Util_Log
 #undef Util_Spawn
 #undef Icons_Ensure
 #undef Tray_Apply
 #undef Tray_GiveBack
-#undef TaskbarPin_TellShortcutChanged
+#undef SHChangeNotify
+#undef Shortcut_ListOurs
+#undef Shortcut_HasAppId
 #undef Taskbar_IsWatched
 #undef Taskbar_Watch
+#undef Taskbar_WatchNow
+#undef Taskbar_WatchLost
 #undef Taskbar_Refresh
 #undef Taskbar_StopWatchers
 #undef Taskbar_WatchRun
@@ -2663,7 +2853,8 @@ static LSTATUS WINAPI FixturePackageListClose(HKEY key)
 #define LONG_WAIT_MS         20000   /* a wait each scenario must end long before */
 #define QUICK_END_MS         3000
 #define SHORT_WAIT_MS        300
-#define STAND_IN_LIFETIME_MS 20000   /* a stand-in Claude's window lives at most this long; its scenario releases it */
+#define STAND_IN_LIFETIME_MS 20000   /* a stand-in Claude's window or process lives at most this long; its scenario ends it */
+#define STAND_IN_ARGUMENT    L"--stand-in"
 
 static HANDLE g_busyWatcherRelease;
 static volatile LONG g_busyWatcherSawStop, g_busyWatcherFinished, g_stopAssertedAtWatcherExit;
@@ -2753,6 +2944,52 @@ static void CheckStopDuringRegistration(void)
     if (g_stopReachedRegistration) CloseHandle(g_stopReachedRegistration);
     g_stopReachedRegistration = NULL;
     EndBusyWatcher();
+}
+
+/* Once Explorer knows the profile's changed shortcuts, the taskbar is told
+ * where each one was, then that each has changed. */
+static void CheckShortcutNotices(void)
+{
+    WCHAR made[MAX_PATH], windows[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA file = { 0 };
+    ShortcutPath one;
+    DWORD count = 0;
+    ShortcutPath *paths = ButtonShortcuts(&count);
+    const ShortcutNotice *told = g_shortcutNotices;
+    if (!Prepared("the profile's shortcuts a button can be made from", paths && count == 2)) return;
+    StringCchCopyW(g_labelBefore, ARRAYSIZE(g_labelBefore), L"Fixture 7f3a old");
+    StringCchCopyW(g_watch.label, ARRAYSIZE(g_watch.label), L"Fixture 7f3a new");
+    g_shortcutNoticeCount = 0;
+    NotifyShortcuts(paths, count);
+    Check("a shortcut renamed with its profile is told from its old name", g_shortcutNoticeCount == 4 && told[0].event == SHCNE_RENAMEITEM &&
+          wcsstr(told[0].before, NAMED_BEFORE) && wcsstr(told[0].now, NAMED_NOW));
+    Check("one with a name of its own is told where it is", g_shortcutNoticeCount == 4 && told[1].event == SHCNE_RENAMEITEM &&
+          wcsstr(told[1].before, NAMED_ALONE) && Core_PathEquals(told[1].before, told[1].now));
+    Check("then each is told changed, the button holding any of them", g_shortcutNoticeCount == 4 && told[2].event == SHCNE_UPDATEITEM &&
+          told[3].event == SHCNE_UPDATEITEM && wcsstr(told[2].before, NAMED_NOW) && wcsstr(told[3].before, NAMED_ALONE));
+    StringCchCopyW(g_labelBefore, ARRAYSIZE(g_labelBefore), g_watch.label);
+    g_shortcutNoticeCount = 0;
+    NotifyShortcuts(paths, count);
+    Check("after a new color, each is told where it is", g_shortcutNoticeCount == 4 && Core_PathEquals(told[0].before, told[0].now));
+    HeapFree(GetProcessHeap(), 0, paths);
+
+    /* Which button was made from a shortcut: this program's file stands for one. */
+    if (Prepared("a file for a shortcut's time", Util_SelfExe(made, ARRAYSIZE(made)) && GetFileAttributesExW(made, GetFileExInfoStandard, &file))) {
+        StringCchCopyW(one, ARRAYSIZE(one), made);
+        GetSystemTimeAsFileTime(&g_buttonSince);
+        Check("a button made after a shortcut is made from it", ButtonHasShortcut(&one, 1));
+        g_buttonSince = file.ftCreationTime;
+        Check("a button made before it has none", !ButtonHasShortcut(&one, 1) && !ButtonHasShortcut(NULL, 0));
+        if (!Util_KnownFolder(&FOLDERID_ImplicitAppShortcuts, windows, ARRAYSIZE(windows))) {
+            printf("  skip  Windows' own shortcut for a button: this user has none\n");
+        } else {
+            StringCchPrintfW(one, ARRAYSIZE(one), L"%s\\1f9e7654d6280ae9" NAMED_NOW, windows);
+            Check("the one Windows made for the button is its own", ButtonHasShortcut(&one, 1));
+        }
+        ZeroMemory(&g_buttonSince, sizeof g_buttonSince);
+    }
+    ZeroMemory(&g_watch, sizeof g_watch);
+    g_labelBefore[0] = 0;
 }
 
 static void CheckWatcherStops(void)
@@ -3179,18 +3416,19 @@ static void ResetReopenRecords(int looksBeforeUpdate)
     g_closedForUpdate = TRUE;
     g_packageLooks = 0;
     g_packageLooksBeforeUpdate = looksBeforeUpdate;
-    g_packageListUnavailable = g_packageListChangesAtOnce = g_appsFolderChangesBeforeUpdate = FALSE;
-    g_packageListOpenKeys = g_packageListArms = g_reopenLaunches = g_reopensRefused = 0;
+    g_updatesGoOn = FALSE;
+    g_reopenLaunches = g_reopensRefused = g_updateWatches = g_startHolds = g_startReleases = g_launchesBeforeRelease = 0;
     g_reopenLaunchResult = S_OK;
     ZeroMemory(&g_watchPkg, sizeof g_watchPkg);
     ResetEvent(g_reopened);
+    ResetEvent(g_updateEnded);
     g_reopenedPid = 0;
 }
 
 static BOOL ReopenFixtureProfile(DWORD *pid)
 {
     *pid = 0;
-    return ReopenAfterUpdate(g_waitProfileIsStock ? STOCK_FOLDER : WAIT_FIXTURE_FOLDER, RAN_PACKAGE, g_waitQuit, g_waitHandover, pid);
+    return ReopenAfterUpdate(g_waitProfileIsStock ? STOCK_FOLDER : WAIT_FIXTURE_FOLDER, RAN_PACKAGE, g_updateEnded, g_waitQuit, g_waitHandover, pid);
 }
 
 /* After a Claude update the watcher opens the profile again once the new
@@ -3202,29 +3440,32 @@ static void CheckReopenAfterUpdate(void)
     DWORD pid;
     ResetReopenRecords(0);
     g_closedForUpdate = FALSE;
-    Check("a Claude that closed for no update is not opened again", !ReopenFixtureProfile(&pid) && g_reopenLaunches == 0);
+    Check("a Claude that closed for no update has none waited for, and holds no start back",
+          !WatchUpdate(WAIT_FIXTURE_FOLDER) && g_updateWatches == 0 && g_startReleases == g_startHolds);
     ResetReopenRecords(0);
-    Check("once the new package is installed, the profile is opened again with it",
-          ReopenFixtureProfile(&pid) && g_reopenLaunches == 1 && pid == REOPENED_CLAUDE_PID &&
-          wcscmp(g_watchPkg.fullName, UPDATED_PACKAGE) == 0);
-    Check("the package list's key is closed after the wait", g_packageListOpenKeys == 0);
-    ResetReopenRecords(1);
-    g_packageListChangesAtOnce = TRUE;
-    Check("a change to the package list brings a new look, the list being watched again",
-          ReopenFixtureProfile(&pid) && g_reopenLaunches == 1 && g_packageListArms == 2 && g_packageListOpenKeys == 0);
-    ResetReopenRecords(1);
-    g_packageListUnavailable = TRUE;
-    g_appsFolderChangesBeforeUpdate = TRUE;
-    Check("without the package list, a change to the Apps folder brings a new look",
-          ReopenFixtureProfile(&pid) && g_reopenLaunches == 1 && g_packageListArms == 0);
-    ResetReopenRecords(3);
+    g_closedForUpdate = TRUE;
+    Check("one that closed for an update has its end watched, and other starts held back at once",
+          WatchUpdate(WAIT_FIXTURE_FOLDER) == g_updateEnded && g_updateWatches == 1 && g_startHolds == 1 && g_startReleases == 0);
+    ResetReopenRecords(0);
     start = GetTickCount64();
-    Check("a new package that shows a moment after the last event is found by one of a few more looks",
-          ReopenFixtureProfile(&pid) && g_reopenLaunches == 1 && g_packageListArms == 1 && GetTickCount64() - start < QUICK_END_MS);
+    Check("the profile is opened again with the new package, at once when the update has already ended",
+          ReopenFixtureProfile(&pid) && g_reopenLaunches == 1 && pid == REOPENED_CLAUDE_PID &&
+          wcscmp(g_watchPkg.fullName, UPDATED_PACKAGE) == 0 && GetTickCount64() - start < QUICK_END_MS);
+    ResetReopenRecords(1);
+    g_updatesGoOn = TRUE;
+    Check("else it is opened when the update ends, not tried before",
+          ReopenFixtureProfile(&pid) && g_reopenLaunches == 1 && wcscmp(g_watchPkg.fullName, UPDATED_PACKAGE) == 0);
+    Check("meanwhile, other profiles are held back, and released before this one opens",
+          g_startHolds == 1 && g_startReleases == 1 && g_launchesBeforeRelease == 0);
+    ResetReopenRecords(1000);
+    g_updatesGoOn = TRUE;
+    Check("an update that fails brings the profile back as it was",
+          ReopenFixtureProfile(&pid) && g_reopenLaunches == 1 && wcscmp(g_watchPkg.fullName, RAN_PACKAGE) == 0);
     ResetReopenRecords(0);
-    g_reopensRefused = 2;
-    Check("a new package that does not start yet is tried again until it does",
-          ReopenFixtureProfile(&pid) && g_reopenLaunches == 3 && pid == REOPENED_CLAUDE_PID);
+    g_updatesGoOn = TRUE;
+    g_reopensRefused = 1;
+    Check("a new package listed before the update has ended is started again once it has",
+          ReopenFixtureProfile(&pid) && g_reopenLaunches == 2 && pid == REOPENED_CLAUDE_PID);
     ResetReopenRecords(0);
     g_reopensRefused = 1000;
     SetEvent(g_waitQuit);
@@ -3236,8 +3477,8 @@ static void CheckReopenAfterUpdate(void)
     ResetReopenRecords(1000);
     SetEvent(g_waitQuit);
     start = GetTickCount64();
-    Check("a stop request during the wait for the new package ends it at once, opening nothing",
-          !ReopenFixtureProfile(&pid) && g_reopenLaunches == 0 && g_packageListOpenKeys == 0 && GetTickCount64() - start < QUICK_END_MS);
+    Check("a stop request during the update ends the wait at once, opening nothing and holding nothing back",
+          !ReopenFixtureProfile(&pid) && g_reopenLaunches == 0 && g_startReleases == 1 && GetTickCount64() - start < QUICK_END_MS);
     ResetEvent(g_waitQuit);
 
     liveClaude = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -3253,6 +3494,7 @@ static void CheckReopenAfterUpdate(void)
         CloseHandle(liveClaude);
     }
     ResetReopenRecords(1);
+    g_updatesGoOn = TRUE;
     g_watcherOpenError = ERROR_INVALID_PARAMETER;
     g_reopenedPid = LAUNCHED_CLAUDE_PID;
     SetEvent(g_reopened);
@@ -3296,6 +3538,8 @@ static void CheckStartHandover(void)
         g_reopenedPid = 0;
         g_handoverWatcher = g_watchWindow;
         g_processStandIn = liveClaude;
+        SendMessageW(g_watchWindow, WM_CLOSE, 0, 0);
+        Check("a close sent by another program leaves the watcher its window", IsWindow(g_watchWindow));
         Check("a start of a profile whose watcher has a window goes to that watcher",
               HandStartToWatcher(WAIT_FIXTURE_FOLDER, LAUNCHED_CLAUDE_PID));
         Check("the watcher, about to end, takes the start with the Claude started for it",
@@ -3370,6 +3614,111 @@ static void CheckRegistrationToEnd(void)
 
 /* The life of a watcher after its start: the wait for the profile's Claude,
  * its reopening after an update, a start handed to it, its end. */
+/* What Chromium programs do as they start and end, without a pause: their
+ * message windows come and go in front of the profile's. */
+static DWORD WINAPI WindowsComeAndGo(void *stop)
+{
+    while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
+        HWND window = CreateWindowExW(0, L"Chrome_MessageWindow", L"C:\\Another program", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL,
+                                      GetModuleHandleW(NULL), NULL);
+        if (window) DestroyWindow(window);
+    }
+    return 0;
+}
+
+static void CheckRunningAmongOthers(void)
+{
+    enum { CHURN_MS = 500, FEW_LOOKS = 100 };
+    static ProfileList list;
+    Profile *profile = &list.items[0];
+    HANDLE stop = CreateEventW(NULL, TRUE, FALSE, NULL), others;
+    HWND window = CreateWindowExW(0, L"Chrome_MessageWindow", g_waitDataDir, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL,
+                                  GetModuleHandleW(NULL), NULL);
+    ULONGLONG end;
+    int looks = 0, missed = 0;
+    if (!Prepared("open the window of a running Claude", stop && window)) return;
+    ZeroMemory(&list, sizeof list);
+    list.count = 1;
+    StringCchCopyW(profile->dataDir, ARRAYSIZE(profile->dataDir), g_waitDataDir);
+    others = CreateThread(NULL, 0, WindowsComeAndGo, stop, 0, NULL);
+    for (end = GetTickCount64() + CHURN_MS; GetTickCount64() < end; looks++) {
+        Claude_UpdateRunning(&list);
+        if (!profile->running || !Claude_IsRunning(profile)) missed++;
+    }
+    SetEvent(stop);
+    if (others) WaitForSingleObject(others, FIXTURE_WAIT_MS);
+    Check("a profile that runs is found while the windows of other programs come and go", others && looks > FEW_LOOKS && !missed);
+    DestroyWindow(window);
+    Claude_UpdateRunning(&list);
+    Check("once its window is gone, it does not run", !profile->running && !Claude_IsRunning(profile));
+    if (others) CloseHandle(others);
+    CloseHandle(stop);
+}
+
+/* A process of Claude's, or of another program's: a copy of this test, which
+ * waits to be ended (wmain). */
+static HANDLE StartStandInProcess(const WCHAR *exe, const WCHAR *arguments)
+{
+    WCHAR line[4 * MAX_PATH];
+    STARTUPINFOW startup = { sizeof startup };
+    PROCESS_INFORMATION process = { 0 };
+    if (FAILED(StringCchPrintfW(line, ARRAYSIZE(line), L"\"%s\" %s", exe, arguments)) ||
+        !CreateProcessW(exe, line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &startup, &process))
+        return NULL;
+    CloseHandle(process.hThread);
+    return process.hProcess;
+}
+
+static void CheckStartsAgain(void)
+{
+    static const struct { const char *what; const WCHAR *folder, *arguments; BOOL again; } kProcesses[] = {
+        { "the process Claude leaves behind to start itself again", L"app", L"--type=relauncher " STAND_IN_ARGUMENT L" --- x \"--user-data-dir=%s\"", TRUE },
+        { "the Claude it has started", L"app", L"\"--user-data-dir=%s\" " STAND_IN_ARGUMENT, TRUE },
+        { "a process that ends with the Claude it was for", L"app", L"--type=renderer " STAND_IN_ARGUMENT L" \"--user-data-dir=%s\"", FALSE },
+        { "Claude Code, whose exe has the same name", L"cli", L"\"--user-data-dir=%s\" " STAND_IN_ARGUMENT, FALSE },
+    };
+    WCHAR self[MAX_PATH], folder[MAX_PATH], exe[MAX_PATH], arguments[2 * MAX_PATH];
+    Profile profile;
+    size_t i;
+    ZeroMemory(&profile, sizeof profile);
+    StringCchCopyW(profile.dataDir, ARRAYSIZE(profile.dataDir), g_waitDataDir);
+    Check("a Claude that has just closed for good does not start again", !Claude_StartsAgain(&profile));
+    for (i = 0; i < ARRAYSIZE(kProcesses); i++) {
+        HANDLE process = NULL;
+        if (JoinPath(g_root, kProcesses[i].folder, folder, ARRAYSIZE(folder)) && (CreateDirectoryW(folder, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) &&
+            JoinPath(folder, L"Claude.exe", exe, ARRAYSIZE(exe)) && GetModuleFileNameW(NULL, self, ARRAYSIZE(self)) && CopyFileW(self, exe, FALSE) &&
+            SUCCEEDED(StringCchPrintfW(arguments, ARRAYSIZE(arguments), kProcesses[i].arguments, g_waitDataDir)))
+            process = StartStandInProcess(exe, arguments);
+        if (!Prepared("start a stand-in for one of Claude's processes", process != NULL)) return;
+        CheckFor(kProcesses[i].again ? "tells that the profile starts again" : "does not tell that the profile starts again", kProcesses[i].what,
+                 Claude_StartsAgain(&profile) == kProcesses[i].again);
+        TerminateProcess(process, 0);
+        WaitForSingleObject(process, FIXTURE_WAIT_MS);
+        CloseHandle(process);
+        DeleteFileW(exe);
+    }
+}
+
+static void CheckLostWatchers(void)
+{
+    static ProfileList list;
+    static const WCHAR *const kFolders[] = { STOCK_FOLDER, L"Claude-Open", L"Claude-Closed" };
+    int i;
+    ZeroMemory(&list, sizeof list);
+    for (i = 0; i < (int)ARRAYSIZE(kFolders); i++) {
+        Profile *profile = &list.items[list.count++];
+        StringCchCopyW(profile->folder, ARRAYSIZE(profile->folder), kFolders[i]);
+        profile->isStock = i == 0;
+        profile->running = i != 2;
+        profile->pid = profile->running ? (DWORD)(500 + i) : 0;
+    }
+    g_watcherStarts = 0;
+    g_watcherArguments[0] = 0;
+    TestedTaskbar_WatchLost(&list);
+    Check("a profile that runs without its watcher gets one; a closed one and Main, which its own icon opens without, do not",
+          g_watcherStarts == 1 && wcscmp(g_watcherArguments, L"--watch \"Claude-Open\" 501") == 0);
+}
+
 static void CheckWatcherLife(void)
 {
     WNDCLASSEXW messageWindowClass;
@@ -3388,15 +3737,17 @@ static void CheckWatcherLife(void)
     g_waitQuit = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_waitHandover = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_started = CreateEventW(NULL, FALSE, FALSE, NULL);
-    g_appsChanged = CreateEventW(NULL, FALSE, FALSE, NULL);
-    g_appsFolderChange = g_appsChanged;
+    g_updateEnded = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_reopened = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_folderWatchArmed = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_creationHookSet = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_standInRelease = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (Prepared("register a private Chrome_MessageWindow class", registered != 0) &&
-        Prepared("create the private wait events", g_waitQuit && g_waitHandover && g_started && g_appsChanged && g_reopened &&
+        Prepared("create the private wait events", g_waitQuit && g_waitHandover && g_started && g_updateEnded && g_reopened &&
                                                    g_folderWatchArmed && g_creationHookSet && g_standInRelease)) {
+        CheckRunningAmongOthers();
+        CheckStartsAgain();
+        CheckLostWatchers();
         CheckWaitEndsAtOnce();
         CheckWaitForLaunchedClaude();
         CheckWaitForFolderChange();
@@ -3410,12 +3761,12 @@ static void CheckWatcherLife(void)
     if (g_waitQuit) CloseHandle(g_waitQuit);
     if (g_waitHandover) CloseHandle(g_waitHandover);
     if (g_started) CloseHandle(g_started);
-    if (g_appsChanged) CloseHandle(g_appsChanged);
+    if (g_updateEnded) CloseHandle(g_updateEnded);
     if (g_reopened) CloseHandle(g_reopened);
     if (g_folderWatchArmed) CloseHandle(g_folderWatchArmed);
     if (g_creationHookSet) CloseHandle(g_creationHookSet);
     if (g_standInRelease) CloseHandle(g_standInRelease);
-    g_waitQuit = g_waitHandover = g_started = g_appsChanged = g_appsFolderChange = g_reopened = NULL;
+    g_waitQuit = g_waitHandover = g_started = g_updateEnded = g_reopened = NULL;
     g_folderWatchArmed = g_creationHookSet = g_standInRelease = NULL;
     if (registered) UnregisterClassW(L"Chrome_MessageWindow", GetModuleHandleW(NULL));
 }
@@ -3457,7 +3808,7 @@ static HRESULT FixtureStartupSetting(const ClaudePackage *package, const Profile
 }
 
 static int g_guiStarts, g_guiErrors;
-static BOOL FixtureGuiStart(const Profile *profile) { (void)profile; g_guiStarts++; return TRUE; }
+static BOOL FixtureGuiStart(const Profile *profile, const WCHAR *session) { (void)profile; (void)session; g_guiStarts++; return TRUE; }
 
 static int FixtureGuiMessage(HWND owner, UINT flags, const WCHAR *format, ...)
 {
@@ -3495,6 +3846,8 @@ static void FixtureGuiRunning(ProfileList *profiles) { (void)profiles; }
 static void FixtureGuiSetProfiles(const ProfileList *profiles) { (void)profiles; }
 static void FixtureGuiReady(BOOL allowChanges) { (void)allowChanges; }
 static void FixtureGuiReload(void) { }
+static void FixtureNoMenuRenewal(const WCHAR *folder) { (void)folder; }
+static void FixtureNoMenus(void) { }
 static UserChoiceState FixtureGuiChoice(void) { return USERCHOICE_OURS; }
 
 static void FixtureGuiProfiles(ProfileList *profiles, const ClaudePackage *package)
@@ -3519,6 +3872,7 @@ static INT_PTR FixtureUninstallDialog(HWND owner, int id, DLGPROC procedure, LPA
 #define Update_Run FixtureStartDownload
 #define Update_RemoveDownload FixtureDeleteDownload
 #define Update_Available FixtureNoNewerRelease
+#define Update_MarkTold FixtureNoNewerRelease
 #define Update_Check FixtureNoReleaseCheck
 #define Update_Download FixtureNoDownload
 #define Shortcut_SetStartup FixtureStartupSetting
@@ -3530,12 +3884,16 @@ static INT_PTR FixtureUninstallDialog(HWND owner, int id, DLGPROC procedure, LPA
 #define TaskbarPin_Refresh FixtureNoPinRefresh
 #define TaskbarPin_RepairOurs FixtureNoPinRepair
 #define Taskbar_Refresh FixtureNoWatcherRefresh
+#define Taskbar_WatchLost FixtureNoLostWatcher
 #define Icons_Ensure FixtureNoIcon
 #define Icons_DeleteStale FixtureKeepIcons
+#define Recent_Renew FixtureNoMenuRenewal
+#define SessionsView_KeepRecent FixtureNoMenus
 #define Profiles_Create FixtureRefuseProfileCreation
 #define Profiles_Update FixtureRefuseProfileChange
 #define Profiles_SetDefault FixtureRefuseDefaultProfile
-#define Profiles_CopySettings FixtureNoSettingsCopy
+#define Settings_Copy FixtureNoSettingsCopy
+#define Settings_ApplyWaiting FixtureNoWaitingSettings
 #define Profiles_Delete FixtureRefuseProfileRemoval
 #define Handler_Register FixtureRefuseHandler
 #define Handler_AskUser FixtureRefuseLinkChooser
@@ -3566,12 +3924,14 @@ static INT_PTR FixtureUninstallDialog(HWND owner, int id, DLGPROC procedure, LPA
 #define Install_Uninstall FixtureGuiUninstall
 #define Gui_Run TestedGui_Run
 #define Gui_ShowSessions TestedGui_ShowSessions
+#define Gui_TitleProfileColumns TestedGui_TitleProfileColumns
 #define Gui_LayoutProfileColumns TestedGui_LayoutProfileColumns
 #define Gui_MainWindowGeometry TestedGui_MainWindowGeometry
 #include "../src/gui.c"
 #undef Update_Run
 #undef Update_RemoveDownload
 #undef Update_Available
+#undef Update_MarkTold
 #undef Update_Check
 #undef Update_Download
 #undef Shortcut_SetStartup
@@ -3583,12 +3943,16 @@ static INT_PTR FixtureUninstallDialog(HWND owner, int id, DLGPROC procedure, LPA
 #undef TaskbarPin_Refresh
 #undef TaskbarPin_RepairOurs
 #undef Taskbar_Refresh
+#undef Taskbar_WatchLost
 #undef Icons_Ensure
 #undef Icons_DeleteStale
+#undef Recent_Renew
+#undef SessionsView_KeepRecent
 #undef Profiles_Create
 #undef Profiles_Update
 #undef Profiles_SetDefault
-#undef Profiles_CopySettings
+#undef Settings_Copy
+#undef Settings_ApplyWaiting
 #undef Profiles_Delete
 #undef Handler_Register
 #undef Handler_AskUser
@@ -3619,6 +3983,7 @@ static INT_PTR FixtureUninstallDialog(HWND owner, int id, DLGPROC procedure, LPA
 #undef Install_Uninstall
 #undef Gui_Run
 #undef Gui_ShowSessions
+#undef Gui_TitleProfileColumns
 #undef Gui_LayoutProfileColumns
 #undef Gui_MainWindowGeometry
 
@@ -3761,17 +4126,23 @@ static BOOL g_routeProfileRunning[ROUTE_PROFILE_COUNT], g_routeLaunchSucceeds[RO
 static ULONGLONG g_routeSignInMinutesAgo[ROUTE_PROFILE_COUNT];
 static BOOL g_routeSignedOut[ROUTE_PROFILE_COUNT], g_routeHasSession[ROUTE_PROFILE_COUNT];
 static int g_routeUpdatingLaunches;     /* so many starts fail while Windows installs an update */
-static DWORD g_routeSlept;
+static DWORD g_routeWaited;
 static ULONGLONG g_routeClock;
+static int g_routeUpdatesEnd;           /* so many waits see an update of Claude end */
+static BOOL g_routeUpdatesUnknown;      /* Windows cannot tell when an update ends */
+static BOOL g_routeStartsHeld, g_routeHeldForGood;   /* a watcher holds starts back, until the first wait for it or for good */
+static BOOL g_routeNoneMeanwhile;                    /* no Claude is installed until then */
+static HANDLE g_routeHeld;
+static int g_routeWaits, g_routeUpdateWatches;
 static BOOL g_routeClaudeMissing, g_routeProfileWatched;
 static int g_routeAnswer = IDNO;
 
-static int g_routeLaunches, g_routeLaunchesOf[ROUTE_PROFILE_COUNT], g_routeWatches, g_routeWatchQueries, g_routePendingApplied;
+static int g_routeLaunches, g_routeLaunchesOf[ROUTE_PROFILE_COUNT], g_routeWatches, g_routeWatchQueries, g_routePendingApplied, g_routeSettingsApplied;
 static int g_routeMessages, g_routePagesOpened, g_routeManagerStarts;
 static UINT g_routeMessageFlags;
 static DWORD g_routeWatchedPid;
 static WCHAR g_routeLaunchedUrl[URL_CCH], g_routeMessageText[1024], g_routeOpenedPage[256], g_routeLog[4096];
-static WCHAR g_routeManagerExe[MAX_PATH], g_routeManagerArguments[64];
+static WCHAR g_routeManagerExe[MAX_PATH], g_routeManagerArguments[128];
 
 static int RouteProfileIndex(const WCHAR *folder)
 {
@@ -3828,10 +4199,37 @@ static ULONGLONG FixtureRouteClock(void)
     return g_routeClock;
 }
 
-static void FixtureRouteSleep(DWORD ms)
+#define ROUTE_UPDATE_ENDED ((HANDLE)(INT_PTR)0x55)
+
+static HANDLE FixtureRouteWatchUpdates(void)
 {
-    g_routeSlept += ms;
+    if (g_routeUpdatesUnknown) return NULL;
+    g_routeUpdateWatches++;
+    return ROUTE_UPDATE_ENDED;
+}
+
+static void FixtureRouteStopWatchingUpdates(void)
+{
+    g_routeUpdateWatches--;
+}
+
+static HANDLE FixtureRouteHeldUntil(void)
+{
+    return g_routeHeld = g_routeStartsHeld ? CreateEventW(NULL, TRUE, FALSE, NULL) : NULL;
+}
+
+static DWORD WINAPI FixtureRouteWait(HANDLE event, DWORD ms)
+{
+    if (event != ROUTE_UPDATE_ENDED && event != g_routeHeld) return WAIT_FAILED;
+    g_routeWaits++;
+    if (event == ROUTE_UPDATE_ENDED ? g_routeWaits <= g_routeUpdatesEnd : !g_routeHeldForGood) {
+        g_routeStartsHeld = FALSE;
+        if (g_routeNoneMeanwhile) g_routeClaudeMissing = g_routeNoneMeanwhile = FALSE;
+        return WAIT_OBJECT_0;
+    }
+    g_routeWaited += ms;
     g_routeClock += ms;
+    return WAIT_TIMEOUT;
 }
 
 static BOOL FixtureRouteSignIn(const ClaudePackage *package, const Profile *profile, ULONGLONG *ticks)
@@ -3848,6 +4246,12 @@ static int FixtureRoutePending(HWND owner, const Profile *profile)
     (void)profile;
     g_routePendingApplied++;
     return 0;
+}
+
+static void FixtureRouteSettings(const Profile *profile)
+{
+    (void)profile;
+    g_routeSettingsApplied++;
 }
 
 static HRESULT FixtureRouteLaunch(const ClaudePackage *package, const Profile *profile, const WCHAR *url, DWORD *pid,
@@ -3934,10 +4338,14 @@ static BOOL FixtureRouteSpawn(const WCHAR *exe, const WCHAR *args, DWORD *pid)
 #define Claude_IsSignedOut FixtureRouteSignedOut
 #define SessionStore_HasSession FixtureRouteHasSession
 #define GetTickCount64 FixtureRouteClock
-#define Sleep FixtureRouteSleep
+#define WaitForSingleObject FixtureRouteWait
 #define Claude_RefreshRunning FixtureRouteRunningNow
 #define Claude_Launch FixtureRouteLaunch
+#define ClaudeUpdate_Watch FixtureRouteWatchUpdates
+#define ClaudeUpdate_StopWatching FixtureRouteStopWatchingUpdates
+#define ClaudeUpdate_HeldUntil FixtureRouteHeldUntil
 #define SessionEdit_ApplyPending FixtureRoutePending
+#define Settings_ApplyWaiting FixtureRouteSettings
 #define Taskbar_Watch FixtureRouteWatch
 #define Taskbar_IsWatched FixtureRouteWatched
 #define Ui_Message FixtureRouteMessage
@@ -3949,6 +4357,7 @@ static BOOL FixtureRouteSpawn(const WCHAR *exe, const WCHAR *args, DWORD *pid)
 #define Launcher_Run TestedLauncher_Run
 #define Launcher_Open TestedLauncher_Open
 #define Launcher_Start TestedLauncher_Start
+#define Launcher_OpenManager TestedLauncher_OpenManager
 #include "../src/router.c"
 #undef Profiles_Load
 #undef Claude_FindPackage
@@ -3957,10 +4366,14 @@ static BOOL FixtureRouteSpawn(const WCHAR *exe, const WCHAR *args, DWORD *pid)
 #undef Claude_IsSignedOut
 #undef SessionStore_HasSession
 #undef GetTickCount64
-#undef Sleep
+#undef WaitForSingleObject
 #undef Claude_RefreshRunning
 #undef Claude_Launch
+#undef ClaudeUpdate_Watch
+#undef ClaudeUpdate_StopWatching
+#undef ClaudeUpdate_HeldUntil
 #undef SessionEdit_ApplyPending
+#undef Settings_ApplyWaiting
 #undef Taskbar_Watch
 #undef Taskbar_IsWatched
 #undef Ui_Message
@@ -3971,13 +4384,15 @@ static BOOL FixtureRouteSpawn(const WCHAR *exe, const WCHAR *args, DWORD *pid)
 #undef Router_Run
 #undef Launcher_Run
 #undef Launcher_Open
+#undef Launcher_OpenManager
 #undef Launcher_Start
 
 static void ResetRouteRecords(void)
 {
-    g_routeLaunches = g_routeWatches = g_routeWatchQueries = g_routePendingApplied = g_routeMessages = 0;
+    g_routeLaunches = g_routeWatches = g_routeWatchQueries = g_routePendingApplied = g_routeSettingsApplied = g_routeMessages = 0;
     g_routePagesOpened = g_routeManagerStarts = 0;
-    g_routeSlept = 0;
+    g_routeWaited = 0;
+    g_routeWaits = 0;
     ZeroMemory(g_routeLaunchesOf, sizeof g_routeLaunchesOf);
     g_routeMessageFlags = 0;
     g_routeWatchedPid = 0;
@@ -3997,8 +4412,8 @@ static void ResetRoute(int count)
     ZeroMemory(g_routeSignInMinutesAgo, sizeof g_routeSignInMinutesAgo);
     ZeroMemory(g_routeSignedOut, sizeof g_routeSignedOut);
     ZeroMemory(g_routeHasSession, sizeof g_routeHasSession);
-    g_routeUpdatingLaunches = 0;
-    g_routeClaudeMissing = g_routeProfileWatched = FALSE;
+    g_routeUpdatingLaunches = g_routeUpdatesEnd = 0;
+    g_routeClaudeMissing = g_routeProfileWatched = g_routeUpdatesUnknown = g_routeStartsHeld = g_routeHeldForGood = g_routeNoneMeanwhile = FALSE;
     g_routeAnswer = IDNO;
     ResetRouteRecords();
 }
@@ -4023,7 +4438,7 @@ static void CheckLauncherWatchers(void)
     result = TestedLauncher_Open(&package, &profile, L"claude://resume?session=fixture", &pid, &identity);
     Check("a link for a running profile that has a watcher starts no second watcher",
           SUCCEEDED(result) && g_routeLaunches == 1 && g_routeWatches == 0 && pid == LAUNCHED_CLAUDE_PID);
-    Check("a running profile is given no queued session changes", g_routePendingApplied == 0);
+    Check("a running profile is given no queued session changes nor settings", g_routePendingApplied == 0 && g_routeSettingsApplied == 0);
     g_routeProfileWatched = FALSE;
     profile.pid = RUNNING_CLAUDE_PID + 1;   /* a Claude of the profile that ended since its caller looked */
     ResetRouteRecords();
@@ -4039,7 +4454,7 @@ static void CheckLauncherWatchers(void)
     g_routeProfileWatched = TRUE;
     ResetRouteRecords();
     result = TestedLauncher_Open(&package, &profile, NULL, &pid, &identity);
-    Check("a profile about to start first gets its queued session changes", g_routePendingApplied == 1);
+    Check("a profile about to start first gets its queued session changes and settings", g_routePendingApplied == 1 && g_routeSettingsApplied == 1);
     Check("a profile just started is watched for the Claude launched for it, whatever watcher was registered",
           SUCCEEDED(result) && g_routeWatches == 1 && g_routeWatchedPid == LAUNCHED_CLAUDE_PID && g_routeWatchQueries == 0);
     profile.running = TRUE;   /* as its caller last saw it: its Claude was quit since, its watcher still ending */
@@ -4147,17 +4562,307 @@ static void CheckRouteDuringUpdate(void)
 {
     ResetRoute(1);
     g_routeLaunchSucceeds[0] = TRUE;
-    g_routeUpdatingLaunches = 3;
-    Check("a profile opened while Claude is being updated opens once it is, without a message",
-          TestedLauncher_Run(kRouteFolders[0]) == 0 && g_routeLaunches == 4 && g_routeMessages == 0 && g_routeWatches == 1 && g_routeSlept >= 3000);
+    g_routeUpdatingLaunches = 2;
+    g_routeUpdatesEnd = 1;
+    Check("a profile opened while Claude is being updated opens when the update ends, without a message",
+          TestedLauncher_Run(kRouteFolders[0], NULL) == 0 && g_routeLaunches == 3 && g_routeMessages == 0 && g_routeWatches == 1 &&
+          g_routeWaits == 1 && g_routeWaited == 0);
+    Check("...and no update is watched after that", g_routeUpdateWatches == 0);
     g_routeUpdatingLaunches = 1;
     ResetRouteRecords();
-    Check("so does a link", TestedRouter_Run(L"claude://resume?session=fixture") == 0 && g_routeLaunches == 2 && g_routeMessages == 0);
+    Check("a link opens at once when the update ended meanwhile",
+          TestedRouter_Run(L"claude://resume?session=fixture") == 0 && g_routeLaunches == 2 && g_routeMessages == 0 && g_routeWaits == 0);
+    g_routeUpdatingLaunches = 4;
+    g_routeUpdatesEnd = 3;
+    ResetRouteRecords();
+    Check("an update followed by another is waited for as well", TestedLauncher_Run(kRouteFolders[0], NULL) == 0 && g_routeLaunches == 5 && g_routeWaits == 3);
     g_routeUpdatingLaunches = 1000;
+    g_routeUpdatesEnd = 0;
     ResetRouteRecords();
     Check("an update that never ends is given up, once, and reported",
-          TestedLauncher_Run(kRouteFolders[0]) == 1 && g_routeMessages == 1 && g_routeWatches == 0 && g_routeSlept >= 30000 && g_routeSlept <= 120000);
-    g_routeUpdatingLaunches = 0;
+          TestedLauncher_Run(kRouteFolders[0], NULL) == 1 && g_routeMessages == 1 && g_routeWatches == 0 && g_routeWaited == UPDATE_PATIENCE_MS);
+    Check("...without a try meanwhile, which would hold it back", g_routeLaunches == 2 && g_routeWaits == 1 && g_routeUpdateWatches == 0);
+    g_routeUpdatesUnknown = TRUE;
+    ResetRouteRecords();
+    Check("an end that Windows cannot tell is not waited for",
+          TestedLauncher_Run(kRouteFolders[0], NULL) == 1 && g_routeMessages == 1 && g_routeLaunches == 2 && g_routeWaits == 0);
+    ResetRoute(1);
+    g_routeLaunchSucceeds[0] = g_routeStartsHeld = TRUE;
+    {
+        Profile profile;
+        ZeroMemory(&profile, sizeof profile);
+        StringCchCopyW(profile.folder, ARRAYSIZE(profile.folder), kRouteFolders[0]);
+        Check("while Windows closes every Claude for an update, a profile that is closed is not started, nor changed",
+              TestedLauncher_Open(&g_manager.pkg, &profile, NULL, NULL, NULL) == CLAUDE_BEING_UPDATED && g_routeLaunches == 0 &&
+              g_routePendingApplied == 0 && g_routeSettingsApplied == 0);
+        g_routeProfileRunning[0] = TRUE;
+        Check("...one still open is reached all the same", SUCCEEDED(TestedLauncher_Open(&g_manager.pkg, &profile, NULL, NULL, NULL)) && g_routeLaunches == 1);
+        g_routeProfileRunning[0] = FALSE;
+    }
+    ResetRouteRecords();
+    Check("a shortcut then opens its profile once the update has ended",
+          TestedLauncher_Run(kRouteFolders[0], NULL) == 0 && g_routeLaunches == 1 && g_routeWaits == 1 && g_routePendingApplied == 1 && g_routeMessages == 0);
+    ResetRouteRecords();
+    g_routeStartsHeld = g_routeClaudeMissing = g_routeNoneMeanwhile = TRUE;
+    Check("...even when the update leaves no Claude at that moment: it is not told missing",
+          TestedLauncher_Run(kRouteFolders[0], NULL) == 0 && g_routeLaunches == 1 && g_routeWaits == 1 && g_routeMessages == 0);
+    ResetRouteRecords();
+    g_routeStartsHeld = g_routeClaudeMissing = g_routeNoneMeanwhile = TRUE;
+    Check("so does a link", TestedRouter_Run(L"claude://resume?session=fixture") == 0 && g_routeLaunches == 1 && g_routeMessages == 0);
+    ResetRouteRecords();
+    g_routeStartsHeld = g_routeHeldForGood = TRUE;
+    Check("starts held back for good are reported once",
+          TestedLauncher_Run(kRouteFolders[0], NULL) == 1 && g_routeLaunches == 0 && g_routeMessages == 1 && g_routeWaited == UPDATE_PATIENCE_MS);
+    ResetRoute(1);
+}
+
+/* ------------------------------------------------------- claude-update.c */
+
+static HRESULT FixtureRuntimeClass(const WCHAR *name, REFIID iid, void **out);
+
+/* Starts held back are this test's own: under another name. */
+static const WCHAR *PrivateEventName(const WCHAR *name)
+{
+    static WCHAR ours[64];
+    return name && SUCCEEDED(StringCchPrintfW(ours, ARRAYSIZE(ours), L"Local\\PlatformTestHeld%lu", GetCurrentProcessId())) ? ours : NULL;
+}
+
+static HANDLE WINAPI FixturePrivateEvent(LPSECURITY_ATTRIBUTES security, BOOL manualReset, BOOL initialState, LPCWSTR name)
+{
+    return CreateEventW(security, manualReset, initialState, PrivateEventName(name));
+}
+
+static HANDLE WINAPI FixtureOpenPrivateEvent(DWORD access, BOOL inherit, LPCWSTR name)
+{
+    return OpenEventW(access, inherit, PrivateEventName(name));
+}
+
+static ULONGLONG g_stepClock = 1000000;
+static ULONGLONG FixtureStepClock(void) { return g_stepClock; }
+
+#define ClaudeUpdate_Watch TestedClaudeUpdate_Watch
+#define ClaudeUpdate_StopWatching TestedClaudeUpdate_StopWatching
+#define ClaudeUpdate_IsUnderWay TestedClaudeUpdate_IsUnderWay
+#define ClaudeUpdate_HoldStarts TestedClaudeUpdate_HoldStarts
+#define ClaudeUpdate_ReleaseStarts TestedClaudeUpdate_ReleaseStarts
+#define ClaudeUpdate_HeldUntil TestedClaudeUpdate_HeldUntil
+#define Util_RuntimeClass FixtureRuntimeClass
+#define Util_Log FixtureLog
+#define CreateEventW FixturePrivateEvent
+#define OpenEventW FixtureOpenPrivateEvent
+#define GetTickCount64 FixtureStepClock
+HANDLE ClaudeUpdate_Watch(void);
+void ClaudeUpdate_StopWatching(void);
+BOOL ClaudeUpdate_IsUnderWay(void);
+void ClaudeUpdate_HoldStarts(void);
+void ClaudeUpdate_ReleaseStarts(void);
+HANDLE ClaudeUpdate_HeldUntil(void);
+#include "../src/claude-update.c"
+#undef ClaudeUpdate_Watch
+#undef ClaudeUpdate_StopWatching
+#undef ClaudeUpdate_IsUnderWay
+#undef ClaudeUpdate_HoldStarts
+#undef ClaudeUpdate_ReleaseStarts
+#undef ClaudeUpdate_HeldUntil
+#undef Util_RuntimeClass
+#undef Util_Log
+#undef CreateEventW
+#undef OpenEventW
+#undef GetTickCount64
+
+/* Windows' package catalog, as claude-update.c uses it. Each object given out
+ * is counted, and once more when it comes back. */
+#define CATALOG_TOKEN 77
+
+typedef __x_ABI_CWindows_CApplicationModel_CIPackageVtbl                  PackageVtbl;
+typedef __x_ABI_CWindows_CApplicationModel_CIPackageIdVtbl                PackageIdVtbl;
+typedef __x_ABI_CWindows_CApplicationModel_CIPackageCatalogVtbl           PackageCatalogVtbl;
+typedef __x_ABI_CWindows_CApplicationModel_CIPackageCatalogStaticsVtbl    PackageCatalogClassVtbl;
+typedef __x_ABI_CWindows_CApplicationModel_CIPackageUpdatingEventArgsVtbl PackageUpdateVtbl;
+
+static int g_catalogObjects;            /* given out and not back yet */
+static HRESULT g_catalogAnswer;         /* to a program that asks to be told of updates */
+static UpdateHandler *g_catalogHandler;
+static boolean g_stepIsLast;
+static const WCHAR *g_stepPackage;      /* NULL: Windows names none */
+
+static ULONG STDMETHODCALLTYPE FixturePackageIdBack(PackageId *This)
+{
+    (void)This;
+    g_catalogObjects--;
+    return 0;
+}
+
+static HRESULT STDMETHODCALLTYPE FixturePackageFullName(PackageId *This, HSTRING *name)
+{
+    (void)This;
+    return WindowsCreateString(g_stepPackage, (UINT32)wcslen(g_stepPackage), name);
+}
+
+static PackageIdVtbl g_packageIdVtbl = { .Release = FixturePackageIdBack, .get_FullName = FixturePackageFullName };
+static PackageId g_packageId = { &g_packageIdVtbl };
+
+static ULONG STDMETHODCALLTYPE FixturePackageBack(Package *This)
+{
+    (void)This;
+    g_catalogObjects--;
+    return 0;
+}
+
+static HRESULT STDMETHODCALLTYPE FixturePackageId(Package *This, PackageId **id)
+{
+    (void)This;
+    g_catalogObjects++;
+    *id = &g_packageId;
+    return S_OK;
+}
+
+static PackageVtbl g_packageVtbl = { .Release = FixturePackageBack, .get_Id = FixturePackageId };
+static Package g_package = { &g_packageVtbl };
+
+static HRESULT STDMETHODCALLTYPE FixtureStepIsLast(PackageUpdate *This, boolean *last)
+{
+    (void)This;
+    *last = g_stepIsLast;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE FixtureStepPackage(PackageUpdate *This, Package **package)
+{
+    (void)This;
+    *package = g_stepPackage ? &g_package : NULL;
+    if (g_stepPackage) g_catalogObjects++;
+    return S_OK;
+}
+
+static PackageUpdateVtbl g_stepVtbl = { .get_IsComplete = FixtureStepIsLast, .get_TargetPackage = FixtureStepPackage };
+static PackageUpdate g_step = { &g_stepVtbl };
+
+static ULONG STDMETHODCALLTYPE FixtureCatalogBack(PackageCatalog *This)
+{
+    (void)This;
+    g_catalogObjects--;
+    return 0;
+}
+
+/* Windows takes a handler it can call from any thread, and asks for it as one of updates. */
+static HRESULT STDMETHODCALLTYPE FixtureCatalogTells(PackageCatalog *This, UpdateHandler *handler, EventRegistrationToken *token)
+{
+    void *same = NULL, *agile = NULL, *other = handler;
+    (void)This;
+    if (FAILED(g_catalogAnswer)) return g_catalogAnswer;
+    if (FAILED(handler->lpVtbl->QueryInterface(handler, &kUpdateHandler, &same)) || same != handler ||
+        FAILED(handler->lpVtbl->QueryInterface(handler, &IID_IAgileObject, &agile)) || agile != handler ||
+        handler->lpVtbl->QueryInterface(handler, &IID_IMarshal, &other) != E_NOINTERFACE || other)
+        return E_NOINTERFACE;
+    g_catalogHandler = handler;
+    token->value = CATALOG_TOKEN;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE FixtureCatalogTellsNoMore(PackageCatalog *This, EventRegistrationToken token)
+{
+    (void)This;
+    if (token.value == CATALOG_TOKEN) g_catalogHandler = NULL;
+    return S_OK;
+}
+
+static PackageCatalogVtbl g_catalogVtbl = {
+    .Release = FixtureCatalogBack, .add_PackageUpdating = FixtureCatalogTells, .remove_PackageUpdating = FixtureCatalogTellsNoMore
+};
+static PackageCatalog g_standInCatalog = { &g_catalogVtbl };
+
+static ULONG STDMETHODCALLTYPE FixtureCatalogClassBack(PackageCatalogClass *This)
+{
+    (void)This;
+    g_catalogObjects--;
+    return 0;
+}
+
+static HRESULT STDMETHODCALLTYPE FixtureCatalogOfUser(PackageCatalogClass *This, PackageCatalog **catalog)
+{
+    (void)This;
+    g_catalogObjects++;
+    *catalog = &g_standInCatalog;
+    return S_OK;
+}
+
+static PackageCatalogClassVtbl g_catalogClassVtbl = { .Release = FixtureCatalogClassBack, .OpenForCurrentUser = FixtureCatalogOfUser };
+static PackageCatalogClass g_catalogClass = { &g_catalogClassVtbl };
+
+static HRESULT FixtureRuntimeClass(const WCHAR *name, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (wcscmp(name, L"Windows.ApplicationModel.PackageCatalog") != 0 || !IsEqualIID(iid, &kPackageCatalogClass)) return E_NOINTERFACE;
+    g_catalogObjects++;
+    *out = &g_catalogClass;
+    return S_OK;
+}
+
+/* Windows tells one step of a package's update: whether it sets `ended`. */
+static BOOL StepSets(HANDLE ended, const WCHAR *package, BOOL last)
+{
+    g_stepPackage = package;
+    g_stepIsLast = (boolean)last;
+    g_catalogHandler->lpVtbl->Invoke(g_catalogHandler, &g_standInCatalog, &g_step);
+    return WaitForSingleObject(ended, 0) == WAIT_OBJECT_0;
+}
+
+/* A watcher whose Claude has closed holds the other starts back: whether it does. */
+static BOOL HoldsStarts(void)
+{
+    HANDLE held;
+    TestedClaudeUpdate_HoldStarts();
+    held = TestedClaudeUpdate_HeldUntil();
+    if (held) CloseHandle(held);
+    return held != NULL;
+}
+
+static void CheckHeldStarts(HANDLE ended)
+{
+    HANDLE held;
+    Check("with no update begun, no start is held back", !HoldsStarts());
+    StepSets(ended, L"Notes_2.0.0.0_x64__fixture", FALSE);
+    Check("nor for another program's update", !HoldsStarts());
+    StepSets(ended, UPDATED_PACKAGE, FALSE);
+    g_stepClock += STEP_RECENT_MS + 1;
+    Check("nor for a download, whose steps are long gone when Claude closes", !HoldsStarts());
+    StepSets(ended, UPDATED_PACKAGE, FALSE);
+    StepSets(ended, UPDATED_PACKAGE, TRUE);
+    Check("nor for an update that has ended", !HoldsStarts());
+    StepSets(ended, UPDATED_PACKAGE, FALSE);
+    g_stepClock += 5000;
+    Check("once Windows has begun an update of Claude, starts are held back", HoldsStarts());
+    held = TestedClaudeUpdate_HeldUntil();
+    Check("...a start that waits goes on when they are released",
+          held && WaitForSingleObject(held, 0) == WAIT_TIMEOUT && (TestedClaudeUpdate_ReleaseStarts(), WaitForSingleObject(held, 0) == WAIT_OBJECT_0));
+    Check("...and a later one does not wait, even while another still holds the event", !TestedClaudeUpdate_HeldUntil());
+    if (held) CloseHandle(held);
+    StepSets(ended, UPDATED_PACKAGE, TRUE);
+}
+
+static void CheckUpdateWatch(void)
+{
+    HANDLE ended;
+    g_catalogAnswer = S_OK;
+    ended = TestedClaudeUpdate_Watch();
+    if (!Prepared("watch the updates of a stand-in package catalog", ended && g_catalogHandler)) return;
+    Check("a step of Claude's update before the last one sets nothing", !StepSets(ended, UPDATED_PACKAGE, FALSE));
+    Check("the end of another program's update sets nothing", !StepSets(ended, L"Notes_2.0.0.0_x64__fixture", TRUE));
+    Check("nor does one that names no package", !StepSets(ended, NULL, TRUE));
+    Check("the end of Claude's update sets the event", StepSets(ended, UPDATED_PACKAGE, TRUE));
+    Check("...once", WaitForSingleObject(ended, 0) == WAIT_TIMEOUT);
+    Check("so does the Microsoft Store's Claude", StepSets(ended, L"AnthropicPBC.Claude_2.0.0.0_x64__fixture", TRUE));
+    SetEvent(ended);
+    Check("a watch asked for again goes on, and forgets the end before",
+          TestedClaudeUpdate_Watch() == ended && WaitForSingleObject(ended, 0) == WAIT_TIMEOUT && g_catalogHandler);
+    CheckHeldStarts(ended);
+    TestedClaudeUpdate_StopWatching();
+    Check("once the watch stops, Windows tells nothing more and has back all it gave", !g_catalogHandler && g_catalogObjects == 0);
+    TestedClaudeUpdate_StopWatching();
+    Check("a watch stops once", g_catalogObjects == 0);
+    g_catalogAnswer = E_ACCESSDENIED;
+    Check("a watch that Windows refuses leaves nothing behind", !TestedClaudeUpdate_Watch() && !g_catalogHandler && g_catalogObjects == 0);
 }
 
 static void CheckRouteFailures(void)
@@ -4203,34 +4908,44 @@ static void CheckLauncherRun(void)
 {
     ResetRoute(1);
     Check("a shortcut to a profile that no longer exists says so, by the name it had, and launches nothing",
-          TestedLauncher_Run(L"Claude-Gone") == 1 && g_routeMessages == 1 && g_routeLaunches == 0 &&
+          TestedLauncher_Run(L"Claude-Gone", NULL) == 1 && g_routeMessages == 1 && g_routeLaunches == 0 &&
           wcsstr(g_routeMessageText, L"Gone") != NULL && wcsstr(g_routeMessageText, L"Claude-Gone") == NULL);
     Check("declining to open the manager starts nothing", g_routeManagerStarts == 0);
     g_routeAnswer = IDYES;
     ResetRouteRecords();
-    TestedLauncher_Run(L"Claude-Gone");
+    TestedLauncher_Run(L"Claude-Gone", NULL);
     Check("accepting starts the manager, this same program, with no argument",
           g_routeManagerStarts == 1 && wcscmp(g_routeManagerExe, ROUTE_SELF_EXE) == 0 && g_routeManagerArguments[0] == 0);
     ResetRoute(1);
     g_routeClaudeMissing = TRUE;
     Check("a shortcut opened without Claude Desktop asks about its download page and launches nothing",
-          TestedLauncher_Run(kRouteFolders[0]) == 1 && g_routeLaunches == 0 && g_routeMessages == 1 &&
+          TestedLauncher_Run(kRouteFolders[0], NULL) == 1 && g_routeLaunches == 0 && g_routeMessages == 1 &&
           (g_routeMessageFlags & MB_TYPEMASK) == MB_YESNO);
     ResetRoute(1);
     Check("a shortcut whose Claude does not start says so",
-          TestedLauncher_Run(kRouteFolders[0]) == 1 && g_routeLaunches == 1 && g_routeMessages == 1 &&
+          TestedLauncher_Run(kRouteFolders[0], NULL) == 1 && g_routeLaunches == 1 && g_routeMessages == 1 &&
           (g_routeMessageFlags & MB_ICONMASK) == MB_ICONERROR);
     g_routeLaunchSucceeds[0] = TRUE;
     ResetRouteRecords();
-    Check("a shortcut opens its profile", TestedLauncher_Run(kRouteFolders[0]) == 0 && g_routeLaunchesOf[0] == 1 && g_routeMessages == 0);
+    Check("a shortcut opens its profile", TestedLauncher_Run(kRouteFolders[0], NULL) == 0 && g_routeLaunchesOf[0] == 1 && g_routeMessages == 0 &&
+          !g_routeLaunchedUrl[0]);
+    ResetRouteRecords();
+    Check("a session of its taskbar menu opens the profile on it",
+          TestedLauncher_Run(kRouteFolders[0], L"0a1b2c3d-1111-4222-8333-444455556666") == 0 && g_routeLaunchesOf[0] == 1 &&
+          wcscmp(g_routeLaunchedUrl, L"claude://resume?session=0a1b2c3d-1111-4222-8333-444455556666") == 0);
+    ResetRouteRecords();
+    Check("anything else there only opens the profile",
+          TestedLauncher_Run(kRouteFolders[0], L"\" --remote-debugging-port=1") == 0 && g_routeLaunchesOf[0] == 1 && !g_routeLaunchedUrl[0]);
     ResetRouteRecords();
     {
         Profile profile;
         ZeroMemory(&profile, sizeof profile);
         StringCchCopyW(profile.folder, ARRAYSIZE(profile.folder), L"Claude-With Space");
-        Check("a profile opened by a process of its own is opened like by its shortcuts", TestedLauncher_Start(&profile) &&
+        Check("a profile opened by a process of its own is opened like by its shortcuts", TestedLauncher_Start(&profile, NULL) &&
               g_routeManagerStarts == 1 && wcscmp(g_routeManagerExe, ROUTE_SELF_EXE) == 0 &&
               wcscmp(g_routeManagerArguments, L"--launch \"Claude-With Space\"") == 0 && g_routeLaunches == 0);
+        Check("...on a session, like by its taskbar menu", TestedLauncher_Start(&profile, L"0a1b2c3d-1111-4222-8333-444455556666") &&
+              wcscmp(g_routeManagerArguments, L"--launch \"Claude-With Space\" 0a1b2c3d-1111-4222-8333-444455556666") == 0);
     }
 }
 
@@ -4238,12 +4953,16 @@ static void CheckLauncherRun(void)
 
 #define NOTIFY_PROFILE_COUNT 3
 #define NOTIFY_FIRST_PID     100    /* profile i's Claude: process NOTIFY_FIRST_PID + i, its window that number too */
-#define NOTIFY_NOBODY        ((HWND)(INT_PTR)7)
+#define NOTIFY_ITSELF        ((HWND)(INT_PTR)7)   /* the notification clicked: in front when Windows calls */
+#define NOTIFY_OURS          ((HWND)(INT_PTR)8)   /* the window this program puts in front */
+#define NOTIFY_MANAGER       ((HWND)(INT_PTR)9)
 #define NOTIFY_OTHER_CLASS   L"{11111111-2222-3333-4444-555555555555}"
 
 static BOOL g_notifyRunning[NOTIFY_PROFILE_COUNT];
-static int g_notifyInFront, g_notifyTopmost, g_notifyComes, g_notifyComesAfterMs;   /* profiles, -1: none */
-static int g_notifyHooks, g_notifyUnhooks, g_notifyAllowed;
+static int g_notifyTopmost, g_notifyComes, g_notifyComesAfterMs;   /* profiles, -1: none */
+static int g_notifyHooks, g_notifyUnhooks, g_notifyAllowed, g_notifyMade, g_notifyGone;
+static HWND g_notifyFront, g_notifyAnnounced;   /* in front, and on its way there */
+static BOOL g_notifyMayCome, g_notifyNeedsHelp;
 static BOOL g_notifyRealTime;
 static ULONGLONG g_notifyClock;
 static WINEVENTPROC g_notifyEvent;
@@ -4252,7 +4971,7 @@ static CLSID g_notifyClass;
 
 static HWND NotifyWindow(int profile)
 {
-    return profile >= 0 ? (HWND)(INT_PTR)(NOTIFY_FIRST_PID + profile) : NOTIFY_NOBODY;
+    return (HWND)(INT_PTR)(NOTIFY_FIRST_PID + profile);
 }
 
 static void FixtureNotifyProfiles(ProfileList *list, const ClaudePackage *package)
@@ -4271,9 +4990,44 @@ static void FixtureNotifyProfiles(ProfileList *list, const ClaudePackage *packag
 
 static BOOL FixtureNotifyPackage(ClaudePackage *package) { ZeroMemory(package, sizeof *package); return TRUE; }
 static int FixtureNotifyTopmost(const ProfileList *list) { (void)list; return g_notifyTopmost; }
-static HWND WINAPI FixtureNotifyFront(void) { return NotifyWindow(g_notifyInFront); }
-static BOOL WINAPI FixtureNotifyAllow(DWORD processId) { g_notifyAllowed += processId == ASFW_ANY; return TRUE; }
 static void FixtureNotifyTheme(void) { }
+
+/* Who is in front, as Windows 10 keeps it. The program it calls may come
+ * forward itself; it lets the others come only once it is in front. A window
+ * that comes is announced first and has its place a moment later (never
+ * without help, when it needs some), unless the one in front leaves first. */
+static HWND WINAPI FixtureNotifyFront(void) { return g_notifyFront; }
+
+static BOOL WINAPI FixtureNotifyAllow(DWORD processId)
+{
+    g_notifyAllowed += processId == ASFW_ANY;
+    g_notifyMayCome = g_notifyFront == NOTIFY_OURS;
+    return TRUE;
+}
+
+static BOOL WINAPI FixtureNotifySetFront(HWND window)
+{
+    if (window != NOTIFY_OURS && g_notifyFront != NOTIFY_OURS) return FALSE;
+    g_notifyFront = window;
+    return TRUE;
+}
+
+static HWND WINAPI FixtureNotifyMake(DWORD exStyle, LPCWSTR name, LPCWSTR title, DWORD style, int x, int y, int width, int height, HWND parent,
+                                     HMENU menu, HINSTANCE instance, LPVOID param)
+{
+    (void)exStyle; (void)name; (void)title; (void)x; (void)y; (void)width; (void)height; (void)parent; (void)menu; (void)instance; (void)param;
+    g_notifyMade += !(style & WS_VISIBLE);
+    return NOTIFY_OURS;
+}
+
+static BOOL WINAPI FixtureNotifyDestroy(HWND window)
+{
+    g_notifyGone += window == NOTIFY_OURS;
+    g_notifyMayCome = FALSE;
+    g_notifyAnnounced = NULL;
+    if (g_notifyFront == NOTIFY_OURS) g_notifyFront = NOTIFY_ITSELF;
+    return TRUE;
+}
 
 static DWORD WINAPI FixtureNotifyOwner(HWND window, LPDWORD processId)
 {
@@ -4281,9 +5035,25 @@ static DWORD WINAPI FixtureNotifyOwner(HWND window, LPDWORD processId)
     return 1;
 }
 
-static int FixtureNotifyOpen(const WCHAR *folder)
+static int g_notifyLostLooks;
+static void FixtureNotifyWatchLost(const ProfileList *list) { g_notifyLostLooks += list->count == NOTIFY_PROFILE_COUNT; }
+
+/* The manager opens, and its window comes to the front. */
+static BOOL FixtureNotifyManager(void)
 {
+    StringCchCopyW(g_notifyOpened, ARRAYSIZE(g_notifyOpened), L"the manager");
+    if (g_notifyEvent) g_notifyEvent(NULL, EVENT_SYSTEM_FOREGROUND, NOTIFY_MANAGER, OBJID_WINDOW, CHILDID_SELF, 0, 0);
+    return TRUE;
+}
+
+static int FixtureNotifyOpen(const WCHAR *folder, const WCHAR *session)
+{
+    if (session) return 1;
+    int i;
     StringCchCopyW(g_notifyOpened, ARRAYSIZE(g_notifyOpened), folder);
+    if (g_notifyRealTime) return 0;
+    for (i = 0; i < NOTIFY_PROFILE_COUNT; i++) if (folder[wcslen(folder) - 1] == L'0' + i) g_notifyComes = i;
+    g_notifyComesAfterMs = (int)g_notifyClock + 2000;   /* a Claude that starts */
     return 0;
 }
 
@@ -4305,13 +5075,26 @@ static BOOL WINAPI FixtureNotifyUnhook(HWINEVENTHOOK hook)
 
 static ULONGLONG WINAPI FixtureNotifyClock(void) { return g_notifyRealTime ? GetTickCount64() : g_notifyClock; }
 
-/* 100 ms go by; the profile expected comes to the front at its time. */
+static void NotifyAnnounce(int profile)
+{
+    if (!g_notifyMayCome) return;
+    g_notifyAnnounced = NotifyWindow(profile);
+    if (g_notifyEvent) g_notifyEvent(NULL, EVENT_SYSTEM_FOREGROUND, g_notifyAnnounced, OBJID_WINDOW, CHILDID_SELF, 0, 0);
+}
+
+/* Time goes by, 100 ms at most; the window expected comes to the front at its time. */
 static DWORD WINAPI FixtureNotifyWait(DWORD count, const HANDLE *handles, DWORD milliseconds, DWORD mask, DWORD flags)
 {
     if (g_notifyRealTime) return MsgWaitForMultipleObjectsEx(count, handles, milliseconds, mask, flags);
-    g_notifyClock += 100;
-    if (g_notifyEvent && g_notifyComes >= 0 && g_notifyClock >= (ULONGLONG)g_notifyComesAfterMs)
-        g_notifyEvent(NULL, EVENT_SYSTEM_FOREGROUND, NotifyWindow(g_notifyComes), OBJID_WINDOW, CHILDID_SELF, 0, 0);
+    g_notifyClock += min(milliseconds, 100);
+    if (g_notifyAnnounced && !g_notifyNeedsHelp) {
+        g_notifyFront = g_notifyAnnounced;
+        g_notifyAnnounced = NULL;
+    }
+    if (g_notifyComes >= 0 && g_notifyClock >= (ULONGLONG)g_notifyComesAfterMs) {
+        NotifyAnnounce(g_notifyComes);
+        g_notifyComes = -1;
+    }
     return WAIT_TIMEOUT;
 }
 
@@ -4326,10 +5109,15 @@ static HRESULT WINAPI FixtureNotifyServe(REFCLSID classId, LPUNKNOWN object, DWO
 #define Claude_FindPackage FixtureNotifyPackage
 #define Claude_TopmostProfile FixtureNotifyTopmost
 #define Launcher_Run FixtureNotifyOpen
+#define Launcher_OpenManager FixtureNotifyManager
+#define Taskbar_WatchLost FixtureNotifyWatchLost
 #define Theme_Init FixtureNotifyTheme
 #define GetForegroundWindow FixtureNotifyFront
 #define GetWindowThreadProcessId FixtureNotifyOwner
 #define AllowSetForegroundWindow FixtureNotifyAllow
+#define SetForegroundWindow FixtureNotifySetFront
+#define CreateWindowExW FixtureNotifyMake
+#define DestroyWindow FixtureNotifyDestroy
 #define SetWinEventHook FixtureNotifyHook
 #define UnhookWinEvent FixtureNotifyUnhook
 #define GetTickCount64 FixtureNotifyClock
@@ -4343,11 +5131,16 @@ static HRESULT WINAPI FixtureNotifyServe(REFCLSID classId, LPUNKNOWN object, DWO
 #undef Profiles_Load
 #undef Claude_FindPackage
 #undef Claude_TopmostProfile
+#undef Launcher_OpenManager
 #undef Launcher_Run
+#undef Taskbar_WatchLost
 #undef Theme_Init
 #undef GetForegroundWindow
 #undef GetWindowThreadProcessId
 #undef AllowSetForegroundWindow
+#undef SetForegroundWindow
+#undef CreateWindowExW
+#undef DestroyWindow
 #undef SetWinEventHook
 #undef UnhookWinEvent
 #undef GetTickCount64
@@ -4362,37 +5155,56 @@ typedef struct NotifyCase {
     const char    *name;
     BOOL           running[NOTIFY_PROFILE_COUNT];
     const WCHAR   *arguments;
-    int            inFront, comes, comesAfterMs, topmost;
-    const WCHAR   *opened;      /* NULL: no profile is opened */
+    int            comes, comesAfterMs;   /* 0 ms: before the profiles are read */
+    BOOL           needsHelp;
+    int            topmost;
+    const WCHAR   *opened;                /* NULL: no profile is opened */
+    int            inFront;               /* whose window the user ends with, -1: the one they were in */
 } NotifyCase;
 
 static void CheckNotificationClicks(void)
 {
+    static const WCHAR kButton[] = L"type=action&action=0&tag=permission-1";
     static const NotifyCase kCases[] = {
-        { "the window that was told is in front already", { TRUE, TRUE, FALSE }, L"", 1, -1, 0, 0, NULL },
-        { "the window that was told comes a moment later", { TRUE, TRUE, FALSE }, L"", -1, 1, 800, 0, NULL },
-        { "a Claude too slow to come: the one used last opens", { TRUE, TRUE, FALSE }, L"", -1, 1, 9000, 1, L"Claude-Notify1" },
-        { "none was told: the Claude used last opens", { TRUE, TRUE, FALSE }, L"", -1, -1, 0, 0, L"Claude-Notify0" },
-        { "none was told, no window of any shows", { FALSE, TRUE, FALSE }, L"", -1, -1, 0, -1, L"Claude-Notify1" },
-        { "every Claude is closed: the default profile opens", { FALSE, FALSE, FALSE }, L"", -1, -1, 0, -1, L"Claude-Notify2" },
-        { "a button's answer stays with the window that showed it", { TRUE, TRUE, FALSE }, L"type=action&action=0&tag=permission-1", -1, -1, 0, 0, NULL },
-        { "a button of a notification whose Claude is closed", { FALSE, FALSE, FALSE }, L"type=action&action=0&tag=permission-1", -1, -1, 0, -1, L"Claude-Notify2" },
+        { "the window that was told comes at once", { TRUE, TRUE, FALSE }, L"", 1, 0, FALSE, 0, NULL, 1 },
+        { "the window that was told comes a moment later", { TRUE, TRUE, FALSE }, L"", 1, 800, FALSE, 0, NULL, 1 },
+        { "the window that was told does not get its place alone", { TRUE, TRUE, FALSE }, L"", 1, 300, TRUE, 0, NULL, 1 },
+        { "a Claude too slow to come: the one used last opens", { TRUE, TRUE, FALSE }, L"", 1, 9000, FALSE, 1, L"Claude-Notify1", 1 },
+        { "none was told: the Claude used last opens", { TRUE, TRUE, FALSE }, L"", -1, 0, FALSE, 0, L"Claude-Notify0", 0 },
+        { "none was told, no window of any shows", { FALSE, TRUE, FALSE }, L"", -1, 0, FALSE, -1, L"Claude-Notify1", 1 },
+        { "every Claude is closed: the default profile opens", { FALSE, FALSE, FALSE }, L"", -1, 0, FALSE, -1, L"Claude-Notify2", 2 },
+        { "the profile opened does not get its place alone", { FALSE, FALSE, FALSE }, L"", -1, 0, TRUE, -1, L"Claude-Notify2", 2 },
+        { "a button's answer leaves the user where they were", { TRUE, TRUE, FALSE }, kButton, -1, 0, FALSE, 0, NULL, -1 },
+        { "a button's answer that brings its window forward", { TRUE, TRUE, FALSE }, kButton, 1, 200, TRUE, 0, NULL, 1 },
+        { "a button of a notification whose Claude is closed", { FALSE, FALSE, FALSE }, kButton, -1, 0, FALSE, -1, L"Claude-Notify2", 2 },
     };
     size_t i;
     for (i = 0; i < ARRAYSIZE(kCases); i++) {
         const NotifyCase *one = &kCases[i];
-        BOOL told = one->arguments[0] && (one->running[0] || one->running[1] || one->running[2]);
+        const BOOL running = one->running[0] || one->running[1] || one->running[2];
+        DWORD longest = !running ? 0 : one->arguments[0] ? ANSWER_WAIT_MS : FRONT_WAIT_MS;
+        int result;
         CopyMemory(g_notifyRunning, one->running, sizeof g_notifyRunning);
-        g_notifyInFront = one->inFront;
-        g_notifyComes = one->comes;
+        g_notifyFront = NOTIFY_ITSELF;
+        g_notifyAnnounced = NULL;
+        g_notifyNeedsHelp = one->needsHelp;
+        g_notifyComes = one->comesAfterMs ? one->comes : -1;
         g_notifyComesAfterMs = one->comesAfterMs;
         g_notifyTopmost = one->topmost;
-        g_notifyHooks = g_notifyUnhooks = 0;
+        g_notifyHooks = g_notifyUnhooks = g_notifyMade = g_notifyGone = g_notifyAllowed = g_notifyLostLooks = 0;
         g_notifyClock = 0;
         g_notifyOpened[0] = 0;
-        CheckFor("a click on a notification", one->name, FollowClick(one->arguments) == 0 && wcscmp(g_notifyOpened, one->opened ? one->opened : L"") == 0);
-        CheckFor("the wait for a window is bounded, and its events let go", one->name, g_notifyClock <= FRONT_WAIT_MS + 100 &&
-                 g_notifyHooks == g_notifyUnhooks && (!told || !g_notifyHooks));
+        ActivatorClicked(&g_activator, L"Fixture!Claude", one->arguments, NULL, 0);
+        if (one->comes >= 0 && !one->comesAfterMs) NotifyAnnounce(one->comes);
+        result = FollowClick(g_arguments);
+        LeaveFront();
+        if (one->opened) longest += OPEN_WAIT_MS;
+        CheckFor("a click on a notification", one->name, result == 0 && wcscmp(g_notifyOpened, one->opened ? one->opened : L"") == 0);
+        CheckFor("the user ends in the right window", one->name, g_notifyFront == (one->inFront < 0 ? NOTIFY_ITSELF : NotifyWindow(one->inFront)));
+        CheckFor("the wait for a window is bounded", one->name, g_notifyClock <= longest + PLACE_TRIES * PLACE_TRY_MS);
+        CheckFor("the windows let come are let from the front, by one never shown that goes, with its events", one->name,
+                 g_notifyAllowed == 1 && g_notifyMade == 1 && g_notifyGone == 1 && g_notifyHooks == 1 && g_notifyUnhooks == 1);
+        CheckFor("a click gives a lost watcher back", one->name, g_notifyLostLooks == 1);
     }
 }
 
@@ -4427,6 +5239,7 @@ static void CheckNotificationClass(void)
     if (!Prepared("COM for the notification class", SUCCEEDED(hr) && SUCCEEDED(CoCreateGuid(&g_notifyClass)))) return;
     g_notifyRealTime = TRUE;
     g_notifyRunning[0] = TRUE;
+    g_notifyFront = NOTIFY_ITSELF;
     g_notifyAllowed = 0;
     g_notifyOpened[0] = 0;
     g_clicked = FALSE;
@@ -4439,6 +5252,13 @@ static void CheckNotificationClass(void)
               wcscmp(g_arguments, L"type=action&action=1&tag=a") == 0);
         Check("a click lets the window that was told come to the front", g_notifyAllowed == 1 && !g_notifyOpened[0]);
     }
+    ActivatorClicked(&g_activator, APP_MANAGER_AUMID, L"", NULL, 0);
+    Check("a click on the manager's own notification opens the manager, in front, and no profile", g_clickedOurs && OpenManager() == 0 &&
+          wcscmp(g_notifyOpened, L"the manager") == 0 && g_front.came && g_front.latest == NOTIFY_MANAGER);
+    LeaveFront();
+    ActivatorClicked(&g_activator, L"Fixture!Claude", L"", NULL, 0);
+    Check("the next one, on Claude's, is Claude's", !g_clickedOurs);
+    LeaveFront();
     g_notifyRealTime = FALSE;
     CoUninitialize();
 }
@@ -4471,10 +5291,12 @@ static void CheckNotificationRegistration(void)
         Check("notifications: Claude's identities name the class", ActivatorOf(kIdentity, activator, ARRAYSIZE(activator)) &&
               Core_EqualsI(activator, ACTIVATOR_TEXT) && ActivatorOf(kStore, activator, ARRAYSIZE(activator)) && Core_EqualsI(activator, ACTIVATOR_TEXT) &&
               ActivatorOf(kNamed, activator, ARRAYSIZE(activator)) && Core_EqualsI(activator, ACTIVATOR_TEXT));
+        Check("notifications: so does the manager's own", ActivatorOf(APP_MANAGER_AUMID, activator, ARRAYSIZE(activator)) && Core_EqualsI(activator, ACTIVATOR_TEXT));
         Check("notifications: an identity that names another class keeps it", ActivatorOf(kTaken, activator, ARRAYSIZE(activator)) &&
               Core_EqualsI(activator, NOTIFY_OTHER_CLASS));
         TestedNotify_Unregister();
         Check("notifications: they go back to Claude, nothing left of the class", !Util_RegKeyExists(HKEY_CURRENT_USER, REG_ACTIVATOR) &&
+              !Util_RegKeyExists(HKEY_CURRENT_USER, REG_IDENTITIES APP_MANAGER_AUMID) &&
               !Util_RegKeyExists(HKEY_CURRENT_USER, REG_IDENTITIES L"Claude_pzs8sxrjxfjjc!Claude") &&
               !Util_RegKeyExists(HKEY_CURRENT_USER, REG_IDENTITIES L"AnthropicPBC.Claude_fnn82j28hfe8t!Claude"));
         Check("notifications: what others wrote stays", ActivatorOf(kTaken, activator, ARRAYSIZE(activator)) && Core_EqualsI(activator, NOTIFY_OTHER_CLASS) &&
@@ -4601,13 +5423,21 @@ static HANDLE WINAPI FixtureUnnamedLogMutex(LPSECURITY_ATTRIBUTES security, BOOL
 #define Util_RegDeleteValue TestedUtil_RegDeleteValue
 #define Util_RegDeleteTree TestedUtil_RegDeleteTree
 #define Util_LocalNowTicks TestedUtil_LocalNowTicks
+#define Util_UnixTimeMs TestedUtil_UnixTimeMs
 #define Util_Log TestedUtil_Log
 #define Util_OpenUrl TestedUtil_OpenUrl
 #define Util_Spawn TestedUtil_Spawn
+#define Util_RuntimeClass TestedUtil_RuntimeClass
 #define Util_IsDirectoryLink TestedUtil_IsDirectoryLink
 #define Util_FitsRecycleBin TestedUtil_FitsRecycleBin
 #define Util_Recycle TestedUtil_Recycle
 #define Util_ReadFile TestedUtil_ReadFile
+#define Util_ReadStart TestedUtil_ReadStart
+#define Util_SaveFile TestedUtil_SaveFile
+#define Util_WriteWhole TestedUtil_WriteWhole
+#define Util_Lock TestedUtil_Lock
+#define Util_Unlock TestedUtil_Unlock
+#define Util_FileTimeMs TestedUtil_FileTimeMs
 #define Util_ExtendedPath TestedUtil_ExtendedPath
 #define Util_FindFiles TestedUtil_FindFiles
 #include "../src/util.c"
@@ -4650,13 +5480,21 @@ static HANDLE WINAPI FixtureUnnamedLogMutex(LPSECURITY_ATTRIBUTES security, BOOL
 #undef Util_RegDeleteValue
 #undef Util_RegDeleteTree
 #undef Util_LocalNowTicks
+#undef Util_UnixTimeMs
 #undef Util_Log
 #undef Util_OpenUrl
 #undef Util_Spawn
+#undef Util_RuntimeClass
 #undef Util_IsDirectoryLink
 #undef Util_FitsRecycleBin
 #undef Util_Recycle
 #undef Util_ReadFile
+#undef Util_ReadStart
+#undef Util_SaveFile
+#undef Util_WriteWhole
+#undef Util_Lock
+#undef Util_Unlock
+#undef Util_FileTimeMs
 #undef Util_ExtendedPath
 #undef Util_FindFiles
 
@@ -4846,6 +5684,8 @@ static BOOL FixtureProfilePackage(ClaudePackage *package)
     return g_claudePackageInstalled;
 }
 
+static void FixtureForgetProfileMenu(const WCHAR *folder) { (void)folder; }
+
 static RemoveResult FixtureRecycleLocation(HWND owner, const WCHAR *const *paths, int count)
 {
     (void)owner; (void)paths; (void)count;
@@ -4871,16 +5711,16 @@ static RemoveResult FixtureRecycleLocation(HWND owner, const WCHAR *const *paths
 #define Install_IsRegistered FixtureNotRegistered
 #define Shortcut_RemoveOurs FixtureKeepShortcuts
 #define Icons_DeleteStale FixtureKeepIcons
+#define Recent_Forget FixtureForgetProfileMenu
 #define SessionStore_PendingPath FixtureNoPendingPath
-#define SetValue ProfilesSetValue   /* taskbar.c, included above, has its own */
 #define Profiles_ResolveStorage TestedProfiles_ResolveStorage
 #define Profiles_Load TestedProfiles_Load
 #define Profiles_Find TestedProfiles_Find
+#define Profiles_Names TestedProfiles_Names
 #define Profiles_DefaultIndex TestedProfiles_DefaultIndex
 #define Profiles_Create TestedProfiles_Create
 #define Profiles_Update TestedProfiles_Update
 #define Profiles_SetDefault TestedProfiles_SetDefault
-#define Profiles_CopySettings TestedProfiles_CopySettings
 #define Profiles_IsLinked TestedProfiles_IsLinked
 #define Profiles_LinkTarget TestedProfiles_LinkTarget
 #define Profiles_ShownFolder TestedProfiles_ShownFolder
@@ -4908,16 +5748,16 @@ int TestedProfiles_Find(const ProfileList *list, const WCHAR *folder);
 #undef Install_IsRegistered
 #undef Shortcut_RemoveOurs
 #undef Icons_DeleteStale
+#undef Recent_Forget
 #undef SessionStore_PendingPath
-#undef SetValue
 #undef Profiles_ResolveStorage
 #undef Profiles_Load
 #undef Profiles_Find
+#undef Profiles_Names
 #undef Profiles_DefaultIndex
 #undef Profiles_Create
 #undef Profiles_Update
 #undef Profiles_SetDefault
-#undef Profiles_CopySettings
 #undef Profiles_IsLinked
 #undef Profiles_LinkTarget
 #undef Profiles_ShownFolder
@@ -5014,6 +5854,11 @@ int wmain(int argc, WCHAR **argv)
     BOOL rootCreated;
     /* The update checks start a copy of this exe as the downloaded release. */
     if (argc == 2 && wcscmp(argv[1], L"--install") == 0) return 0;
+    /* Others are stand-ins for a process of Claude's (CheckStartsAgain), until the check ends them. */
+    if (argc > 2 && (wcscmp(argv[1], STAND_IN_ARGUMENT) == 0 || wcscmp(argv[2], STAND_IN_ARGUMENT) == 0)) {
+        Sleep(STAND_IN_LIFETIME_MS);
+        return 0;
+    }
     rootCreated = CreatePrivateRoot();
     if (!rootCreated)
         setupFailure = "no private folder could be created in %TEMP%";
@@ -5046,6 +5891,7 @@ int wmain(int argc, WCHAR **argv)
         CheckCleanupAfterExit();
     }
     EndInstallFixture();
+    CheckShortcutNotices();
     CheckWatcherStops();
     CheckWatcherLife();
     CheckLateDownloads();
@@ -5056,6 +5902,7 @@ int wmain(int argc, WCHAR **argv)
     CheckRouteTargets();
     CheckRouteNarrowed();
     CheckRouteDuringUpdate();
+    CheckUpdateWatch();
     CheckRouteFailures();
     CheckLauncherRun();
     CheckNotificationClicks();
