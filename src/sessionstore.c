@@ -254,6 +254,19 @@ static const Transcript *FindTranscript(const Transcripts *transcripts, const WC
     return hit;
 }
 
+void SessionStore_PlaceTranscripts(TranscriptPlace *places, int count)
+{
+    Transcripts transcripts;
+    int i;
+    ZeroMemory(&transcripts, sizeof transcripts);
+    LoadTranscripts(&transcripts, NULL);
+    for (i = 0; i < count; i++) {
+        const Transcript *transcript = places[i].path[0] ? NULL : FindTranscript(&transcripts, places[i].id);
+        if (transcript) StringCchCopyW(places[i].path, ARRAYSIZE(places[i].path), transcript->path);
+    }
+    if (transcripts.items) HeapFree(GetProcessHeap(), 0, transcripts.items);
+}
+
 /* The transcript `id`, in whatever folder, is one an entry names. */
 static void NameTranscript(Transcripts *transcripts, const WCHAR *id)
 {

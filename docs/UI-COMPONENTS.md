@@ -46,7 +46,7 @@ HWND viewport = Theme_SmoothView(table);
 Theme_Apply(dialog);
 ```
 
-Populate, select and query rows through `table`; position, hide and show the scrolling area through `viewport`. The viewport takes the control's dialog ID and frame and forwards its notifications. `Theme_SmoothView` returns an existing viewport, whether it is given the table or the viewport.
+Populate, select and query rows through `table`; position, hide and show the scrolling area through `viewport`. The viewport takes the control's dialog ID and frame and forwards its notifications and the menus asked for in it. `Theme_SmoothView` returns an existing viewport, whether it is given the table or the viewport.
 
 The viewport brings the keyboard's row into sight when the keyboard or the program moves it (arrows, type-ahead, Page Up and Down, a click on another row, `ListView_EnsureVisible`, `TreeView_EnsureVisible`, `LB_SETCARETINDEX`, a selection set while the control draws). Refilling, expanding a folder with its arrow and resizing keep the scroll position. A refill is what happens between `WM_SETREDRAW` FALSE and TRUE: a selection set there is not followed, so a background refill never jumps; the caller that wants the row in sight asks once drawing is back on. Ctrl with a navigation key scrolls a tree's viewport without moving its selection. A control too tall for a viewport (`THEME_VIEW_MAX_PX`, 30,000 pixels), or showing its own horizontal scroll bar (a table whose columns are wider than the viewport), scrolls itself by rows, with the same smooth wheel: its scroll bars are then at the viewport's edges, as a native list's, never at the end of its rows. The rows on top stay on top as it starts and stops.
 
@@ -64,6 +64,9 @@ Feature-specific content uses the same primitives:
 - `Theme_CreateFonts` and `Theme_FreeFonts` manage script-aware text, strong, heading and other font variants.
 - `Theme_DrawRow` takes the owning HWND for its DPI, paints row state and returns its text color; `Theme_RowMuted` gives the row's secondary text color.
 - `Theme_DrawTreeGlyph` paints a folder's open or closed arrow from the tree's own theme, hot with the row (`THEME_ROW_HOT`).
+- `Theme_DrawIcon` paints one of Windows' symbols (`ThemeIcon`) in the middle of a rectangle, and `Theme_DrawRowButton` a small button on a row: its symbol alone at rest, faint when disabled, in a box under the mouse or pressed. The feature finds which one the mouse is on, from the rectangles it draws.
+- `THEME_LINK` is the color of a text to click; `Theme_Mix` gives the colors in between two of the palette.
+- `Theme_Frames` runs a window's own short animation: `WM_THEME_FRAME` comes at each refresh of the screen, from the wheel's clock, until the window ends it. It gives FALSE when Windows' animations are off: the window then draws the end at once.
 - `Theme_DrawFocusCue` marks the keyboard's row, after keyboard use only; a feature's custom-drawn tree or list draws it for its focused row.
 - `Theme_DrawButton` and `Theme_DrawDropDown` paint interactive surfaces; `Theme_DropDownWidth` is the width a drop-down button needs for its caption, `Theme_DropDownLabel` the room its caption gets, and `Theme_TableCellText` where a table cell's text is drawn, which tips measure too.
 - `Theme_TrackDropDown` tracks their native popup menus.

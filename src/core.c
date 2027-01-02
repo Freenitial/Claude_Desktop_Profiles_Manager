@@ -553,6 +553,16 @@ BOOL Core_CommandOpensProfile(const WCHAR *commandLine, const Profile *profile)
     return profile->isStock ? !Core_ContainsI(commandLine, L"--user-data-dir") : Core_ArgsReferenceDir(commandLine, profile->dataDir);
 }
 
+/* Something follows the program in this command line. */
+BOOL Core_CommandHasArguments(const WCHAR *commandLine)
+{
+    const WCHAR *p = commandLine ? commandLine : L"";
+    BOOL quoted = FALSE;
+    while (*p && (quoted || (*p != L' ' && *p != L'\t'))) quoted ^= *p++ == L'"';
+    while (*p == L' ' || *p == L'\t') p++;
+    return *p != 0;
+}
+
 /* `text` (a package name, or a shell parsing name holding one) names a
  * package called Claude, whatever its publisher: "Claude_" starts it or
  * follows a backslash or a dot (AnthropicPBC.Claude_...). */
@@ -705,12 +715,17 @@ static size_t SkipSpace(const char *s, size_t len, size_t i)
     return i;
 }
 
-/* The end of the JSON string that starts at s[i] (a quote), 0 when unterminated. */
+/* The end of the JSON string that starts at s[i] (a quote), 0 when
+ * unterminated: its first quote after an even number of backslashes. (A
+ * string of a transcript can hold a whole file or picture.) */
 static size_t StringEnd(const char *s, size_t len, size_t i)
 {
-    for (i++; i < len; i++) {
-        if (s[i] == '\\') i++;
-        else if (s[i] == '"') return i + 1;
+    const char *quote, *first = s + i + 1, *at = first;
+    size_t backslashes;
+    while (at < s + len && (quote = (const char *)memchr(at, '"', (size_t)(s + len - at))) != NULL) {
+        for (backslashes = 0; quote - backslashes > first && quote[-1 - (ptrdiff_t)backslashes] == '\\'; backslashes++);
+        at = quote + 1;
+        if (backslashes % 2 == 0) return (size_t)(at - s);
     }
     return 0;
 }
@@ -854,12 +869,54 @@ static BOOL JsonUtf16(const char *utf8, size_t length, WCHAR *out, size_t cch)
     return TRUE;
 }
 
+/* A JSON string (quotes included) decoded into `utf8`, which has room for
+ * `len` bytes: it never gets longer. FALSE when it is malformed. */
+static BOOL DecodeString(const char *raw, size_t len, char *utf8, size_t *length)
+{
+    size_t i, n = 0;
+    if (len < 2 || raw[0] != '"' || raw[len - 1] != '"') return FALSE;
+    for (i = 1; i + 1 < len; i++) {
+        char c = raw[i];
+        DWORD cp, low;
+        if (c != '\\') {
+            if ((unsigned char)c < 0x20 || c == '"') return FALSE;
+            utf8[n++] = c;
+            continue;
+        }
+        if (++i + 1 >= len) return FALSE;
+        switch (raw[i]) {
+        case '"': case '\\': case '/': utf8[n++] = raw[i]; break;
+        case 'b': utf8[n++] = '\b'; break;
+        case 'f': utf8[n++] = '\f'; break;
+        case 'n': utf8[n++] = '\n'; break;
+        case 'r': utf8[n++] = '\r'; break;
+        case 't': utf8[n++] = '\t'; break;
+        case 'u':
+            if (i + 5 > len - 1 || !Hex4(raw + i + 1, &cp)) return FALSE;
+            i += 4;
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 7 <= len - 1 && raw[i + 1] == '\\' && raw[i + 2] == 'u' &&
+                Hex4(raw + i + 3, &low) && low >= 0xDC00 && low <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                i += 6;
+            } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+                cp = 0xFFFD;   /* a lone surrogate */
+            }
+            if (!PutUtf8(utf8, len, &n, cp)) return FALSE;
+            break;
+        default:
+            return FALSE;
+        }
+    }
+    *length = n;
+    return TRUE;
+}
+
 /* A JSON string as Core_JsonMember gives it (quotes included), decoded to
  * UTF-16. FALSE when it is not a string, is malformed or does not fit. */
 BOOL Core_JsonString(const char *raw, size_t len, WCHAR *out, size_t cch)
 {
     char *utf8;
-    size_t i, length = 0;
+    size_t i, length;
     BOOL ok;
     if (!raw || !out || cch == 0 || len < 2 || raw[0] != '"' || raw[len - 1] != '"') return FALSE;
     out[0] = 0;
@@ -870,45 +927,9 @@ BOOL Core_JsonString(const char *raw, size_t len, WCHAR *out, size_t cch)
     if (i + 1 == len) return JsonUtf16(raw + 1, len - 2, out, cch);
     utf8 = (char *)HeapAlloc(GetProcessHeap(), 0, len);
     if (!utf8) return FALSE;
-    for (i = 1; i + 1 < len; i++) {
-        char c = raw[i];
-        DWORD cp, low;
-        if (c != '\\') {
-            if ((unsigned char)c < 0x20 || c == '"') goto bad;
-            utf8[length++] = c;
-            continue;
-        }
-        if (++i + 1 >= len) goto bad;
-        switch (raw[i]) {
-        case '"': case '\\': case '/': utf8[length++] = raw[i]; break;
-        case 'b': utf8[length++] = '\b'; break;
-        case 'f': utf8[length++] = '\f'; break;
-        case 'n': utf8[length++] = '\n'; break;
-        case 'r': utf8[length++] = '\r'; break;
-        case 't': utf8[length++] = '\t'; break;
-        case 'u':
-            if (i + 5 > len - 1 || !Hex4(raw + i + 1, &cp)) goto bad;
-            i += 4;
-            if (cp >= 0xD800 && cp <= 0xDBFF && i + 7 <= len - 1 && raw[i + 1] == '\\' && raw[i + 2] == 'u' &&
-                Hex4(raw + i + 3, &low) && low >= 0xDC00 && low <= 0xDFFF) {
-                cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
-                i += 6;
-            } else if (cp >= 0xD800 && cp <= 0xDFFF) {
-                cp = 0xFFFD;   /* a lone surrogate */
-            }
-            if (!PutUtf8(utf8, len, &length, cp)) goto bad;
-            break;
-        default:
-            goto bad;
-        }
-    }
-    ok = JsonUtf16(utf8, length, out, cch);
+    ok = DecodeString(raw, len, utf8, &length) && JsonUtf16(utf8, length, out, cch);
     HeapFree(GetProcessHeap(), 0, utf8);
     return ok;
-bad:
-    HeapFree(GetProcessHeap(), 0, utf8);
-    out[0] = 0;
-    return FALSE;
 }
 
 /* A JSON string to show, decoded as Core_JsonString does; one longer than
@@ -1263,6 +1284,299 @@ BOOL Core_PendingReplaces(const PendingEdit *queued, const PendingEdit *added)
 {
     return EqualsI(queued->key, -1, added->key, -1) &&
            (queued->op == added->op || queued->op == PENDING_REMOVE || added->op == PENDING_REMOVE);
+}
+
+/* ------------------------------------------------ what a conversation says */
+
+static BOOL IsNamed(const JsonMember *member, const char *name)
+{
+    return member->keyLength == strlen(name) && memcmp(member->key, name, member->keyLength) == 0;
+}
+
+static BOOL IsText(const JsonMember *member, const char *text)
+{
+    const size_t length = strlen(text);
+    return member->valueLength == length + 2 && member->value[0] == '"' && memcmp(member->value + 1, text, length) == 0;
+}
+
+static BOOL StartsWith(const char *text, size_t len, const char *start)
+{
+    const size_t length = strlen(start);
+    return len >= length && memcmp(text, start, length) == 0;
+}
+
+/* `what` in `text`, or NULL. */
+static const char *FindText(const char *text, size_t len, const char *what)
+{
+    const size_t length = strlen(what);
+    const char *at = text;
+    while (len - (size_t)(at - text) >= length && (at = (const char *)memchr(at, what[0], len - (size_t)(at - text) - length + 1)) != NULL) {
+        if (memcmp(at, what, length) == 0) return at;
+        at++;
+    }
+    return NULL;
+}
+
+/* The bytes of a space at `text`: a control character (a line end), an ASCII
+ * space, or the no-break ones French puts in numbers and before its double
+ * marks. 0: no space. */
+static size_t SpaceBytes(const char *text, size_t len)
+{
+    if ((unsigned char)text[0] <= ' ' || text[0] == 0x7F) return 1;
+    if (StartsWith(text, len, "\xC2\xA0")) return 2;                                      /* U+00A0 */
+    return StartsWith(text, len, "\xE2\x80\xAF") || StartsWith(text, len, "\xE2\x80\x89") ? 3 : 0;   /* U+202F, U+2009 */
+}
+
+/* The marks at the start of a line that only lay it out: the # of a heading,
+ * or a whole line that is a rule or the one under a table's titles. */
+static size_t LineMarks(const char *text, size_t len)
+{
+    size_t i = 0, rule = 0;
+    while (i < len && text[i] == '#') i++;
+    if (i) return i <= 6 && i < len && text[i] == ' ' ? i : 0;
+    for (; i < len && text[i] != '\n'; i++) {
+        if (!strchr("-=_*|: \t\r", text[i])) return 0;
+        if (strchr("-=_*", text[i])) rule++;
+    }
+    return rule >= 3 ? i : 0;
+}
+
+/* What Claude Code puts in a message around its words: a reminder, whole, or
+ * the tags around a pasted text. 0: nothing of the kind at `text` (a <). */
+static size_t AddedBytes(const char *text, size_t len)
+{
+    static const char reminder[] = "<system-reminder>", reminderEnd[] = "</system-reminder>";
+    const char *end;
+    if (StartsWith(text, len, reminder)) {
+        end = FindText(text, len, reminderEnd);
+        return end ? (size_t)(end - text) + sizeof reminderEnd - 1 : len;
+    }
+    if (!StartsWith(text, len, "<pasted_content") && !StartsWith(text, len, "</pasted_content")) return 0;
+    end = (const char *)memchr(text, '>', len);
+    return end ? (size_t)(end - text) + 1 : 0;
+}
+
+/* `text` on one line, as it is shown and searched: each run of spaces and
+ * line ends is one space, and what only lays a text out goes (LineMarks,
+ * ** and `), with what Claude Code adds. Returns its new length. */
+static size_t OneLine(char *text, size_t len)
+{
+    size_t i = 0, n = 0, skip;
+    BOOL lineStart = TRUE;
+    while (i < len) {
+        if ((skip = SpaceBytes(text + i, len - i)) != 0) {
+            if (text[i] == '\n') lineStart = TRUE;
+            i += skip;
+            if (n && text[n - 1] != ' ') text[n++] = ' ';
+            continue;
+        }
+        skip = lineStart ? LineMarks(text + i, len - i) : 0;
+        if (!skip && text[i] == '<') skip = AddedBytes(text + i, len - i);
+        if (!skip && text[i] == '`') skip = 1;
+        if (!skip && text[i] == '*' && i + 1 < len && text[i + 1] == '*') skip = 2;
+        lineStart = FALSE;
+        if (skip) i += skip;
+        else text[n++] = text[i++];
+    }
+    while (n && text[n - 1] == ' ') n--;
+    return n;
+}
+
+/* A user's message the user did not write: Claude Code's notes are between
+ * tags whose names have a dash or an underscore (<task-notification>,
+ * <command-name>...), which HTML's have not. */
+static BOOL IsNote(const char *text, size_t len)
+{
+    size_t i = 0, name;
+    BOOL joined = FALSE;
+    while (i < len && SpaceBytes(text + i, len - i)) i += SpaceBytes(text + i, len - i);
+    if (StartsWith(text + i, len - i, "[Request interrupted by user")) return TRUE;
+    if (i >= len || text[i] != '<') return FALSE;
+    for (name = ++i; i < len && ((text[i] | 0x20) >= 'a' && (text[i] | 0x20) <= 'z' || text[i] == '-' || text[i] == '_'); i++)
+        if (i > name && (text[i] == '-' || text[i] == '_')) joined = TRUE;
+    return joined && !StartsWith(text + name, len - name, "system-reminder>") && !StartsWith(text + name, len - name, "pasted_content");
+}
+
+/* The JSON string `raw` added to the message that starts at out[0] and is
+ * `*length` long so far. Its decoded bytes fit: see Core_MessageText. */
+static void AddWords(const char *raw, size_t len, BOOL fromUser, char *out, size_t cap, size_t *length)
+{
+    char *words = out + *length + 1;   /* after the space that parts it from the words before */
+    size_t n;
+    if (len + *length + 1 > cap || !DecodeString(raw, len, words, &n) || (fromUser && IsNote(words, n)) || (n = OneLine(words, n)) == 0) return;
+    if (*length) out[(*length)++] = ' ';
+    MoveMemory(out + *length, words, n);
+    *length += n;
+}
+
+/* A UUID as Claude writes it, quotes included. */
+static BOOL JsonGuid(const JsonMember *member, GUID *id)
+{
+    BYTE bytes[16];
+    size_t i, n = 0;
+    if (member->valueLength != 38 || member->value[0] != '"') return FALSE;
+    for (i = 1; i < 37; i++) {
+        int high, low;
+        if (i == 9 || i == 14 || i == 19 || i == 24) {
+            if (member->value[i] != '-') return FALSE;
+            continue;
+        }
+        if ((high = HexDigit(member->value[i])) < 0 || (low = HexDigit(member->value[++i])) < 0) return FALSE;
+        bytes[n++] = (BYTE)(high << 4 | low);
+    }
+    id->Data1 = (ULONG)bytes[0] << 24 | (ULONG)bytes[1] << 16 | (ULONG)bytes[2] << 8 | bytes[3];
+    id->Data2 = (USHORT)(bytes[4] << 8 | bytes[5]);
+    id->Data3 = (USHORT)(bytes[6] << 8 | bytes[7]);
+    CopyMemory(id->Data4, bytes + 8, sizeof id->Data4);
+    return TRUE;
+}
+
+/* What one line of a transcript says in the conversation: what the user
+ * wrote or Claude answered, on one line of UTF-8 in `out` (`cap` bytes, at
+ * least `len` + 2). Returns its length, 0 for a line that says nothing: a
+ * tool's call or result, Claude's thoughts, what Claude Code notes, adds or
+ * sums up, and its other records. */
+size_t Core_MessageText(const char *line, size_t len, char *out, size_t cap, CoreMessage *message)
+{
+    static const char *const kUnsaid[] = { "isMeta", "isSidechain", "isCompactSummary", "isVisibleInTranscriptOnly", "isApiErrorMessage" };
+    static const char content[] = "\"content\":[{\"";
+    JsonMember member, said = { 0 }, part;
+    WCHAR when[40];
+    enum { NOT_SAID, USER, CLAUDE, SENT_MEANWHILE } who = NOT_SAID;
+    size_t at = 0, length = 0, i;
+    const char *first = FindText(line, min(len, 4096), content);
+    ZeroMemory(message, sizeof *message);
+    /* Most of a transcript is its tools' results: known by their start. */
+    if (first) {
+        first += sizeof content - 1;
+        if (StartsWith(first, (size_t)(line + len - first), "tool_use_id\"") || StartsWith(first, (size_t)(line + len - first), "type\":\"tool_result\"")) return 0;
+    }
+    while (NextMember(line, len, &at, &member)) {
+        if (IsNamed(&member, "type")) {
+            who = IsText(&member, "user") ? USER : IsText(&member, "assistant") ? CLAUDE : IsText(&member, "attachment") ? SENT_MEANWHILE : NOT_SAID;
+            if (who == NOT_SAID) return 0;
+        } else if (IsNamed(&member, "message") || IsNamed(&member, "attachment")) {
+            said = member;
+        } else if (IsNamed(&member, "uuid")) {
+            JsonGuid(&member, &message->id);
+        } else if (IsNamed(&member, "timestamp")) {
+            if (Core_JsonString(member.value, member.valueLength, when, ARRAYSIZE(when))) message->time = Core_IsoTimeMs(when);
+        } else if (Core_JsonTrue(member.value, member.valueLength)) {
+            for (i = 0; i < ARRAYSIZE(kUnsaid); i++)
+                if (IsNamed(&member, kUnsaid[i])) return 0;
+        }
+    }
+    if (who == NOT_SAID || !said.value) return 0;
+    message->fromUser = who != CLAUDE;
+    if (who == SENT_MEANWHILE) {   /* a message the user sent while Claude worked */
+        if (!FindMember(said.value, said.valueLength, "commandMode", 11, &part) || !IsText(&part, "prompt") ||
+            (FindMember(said.value, said.valueLength, "isMeta", 6, &part) && Core_JsonTrue(part.value, part.valueLength)) ||
+            !FindMember(said.value, said.valueLength, "prompt", 6, &part))
+            return 0;
+    } else if (!FindMember(said.value, said.valueLength, "content", 7, &part)) {
+        return 0;
+    }
+    if (part.value[0] == '"') {
+        AddWords(part.value, part.valueLength, message->fromUser, out, cap, &length);
+    } else if (part.value[0] == '[') {
+        const char *blocks = part.value;
+        const size_t blocksLength = part.valueLength;
+        for (i = 1; (i = SkipSpace(blocks, blocksLength, i)) < blocksLength && blocks[i] == '{'; i++) {
+            const size_t end = ValueEnd(blocks, blocksLength, i);
+            if (!end) break;
+            if (FindMember(blocks + i, end - i, "type", 4, &part) && IsText(&part, "text") && FindMember(blocks + i, end - i, "text", 4, &part))
+                AddWords(part.value, part.valueLength, message->fromUser, out, cap, &length);
+            i = SkipSpace(blocks, blocksLength, end);
+            if (i >= blocksLength || blocks[i] != ',') break;
+        }
+    }
+    return length;
+}
+
+/* A character in UTF-8; returns its length. */
+static BYTE Utf8Form(const WCHAR *c, int units, char *form)
+{
+    return (BYTE)WideCharToMultiByte(CP_UTF8, 0, c, units, form, 4, NULL, NULL);
+}
+
+/* What is looked for, as typed: put on one line as the text it is looked for
+ * in (OneLine). FALSE when nothing is left to look for. */
+BOOL Core_MakeWords(const WCHAR *typed, CoreWords *words)
+{
+    WCHAR line[CORE_WORDS_MAX + 1], other;
+    char utf8[CORE_WORDS_MAX * 3 + 1];
+    int length = WideCharToMultiByte(CP_UTF8, 0, typed, (int)min(wcslen(typed), CORE_WORDS_MAX), utf8, sizeof utf8, NULL, NULL), i;
+    words->count = 0;
+    length = length > 0 ? MultiByteToWideChar(CP_UTF8, 0, utf8, (int)OneLine(utf8, (size_t)length), line, CORE_WORDS_MAX) : 0;
+    for (i = 0; i < length; i++) {
+        const int units = IS_HIGH_SURROGATE(line[i]) && i + 1 < length ? 2 : 1;
+        const int n = words->count++;
+        words->at[n].length[0] = words->at[n].length[1] = Utf8Form(line + i, units, words->at[n].form[0]);
+        CopyMemory(words->at[n].form[1], words->at[n].form[0], 4);
+        if (units == 1 && (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, line + i, 1, &other, 1, NULL, NULL, 0) == 1 && other != line[i] ||
+                           LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, line + i, 1, &other, 1, NULL, NULL, 0) == 1 && other != line[i]))
+            words->at[n].length[1] = Utf8Form(&other, 1, words->at[n].form[1]);
+        i += units - 1;
+    }
+    return words->count > 0;
+}
+
+/* The next place of `words` in a UTF-8 text from `from` on, in capitals or
+ * not, and how long they are there; `len` when there is none. */
+size_t Core_FindWords(const char *text, size_t len, size_t from, const CoreWords *words, size_t *foundLen)
+{
+    const char one = words->at[0].form[0][0], other = words->at[0].form[1][0];
+    size_t i, at;
+    int n, form;
+    for (i = from; i < len; i++) {
+        if (text[i] != one && text[i] != other) continue;
+        for (n = 0, at = i; n < words->count; n++, at += words->at[n - 1].length[form]) {
+            for (form = 0; form < 2; form++)
+                if (len - at >= words->at[n].length[form] && memcmp(text + at, words->at[n].form[form], words->at[n].length[form]) == 0) break;
+            if (form == 2) break;
+        }
+        if (n < words->count) continue;
+        *foundLen = at - i;
+        return i;
+    }
+    *foundLen = 0;
+    return len;
+}
+
+#define EXCERPT_BEFORE 120   /* characters of a message shown around the words found, at most */
+#define EXCERPT_AFTER  300
+
+/* A piece of a message around words found in it, at `at`: from the start of
+ * their sentence when it is near, else from a whole word. */
+void Core_Excerpt(const char *message, size_t len, size_t at, size_t foundLen, CoreExcerpt *excerpt)
+{
+    WCHAR *text = excerpt->text;
+    size_t from = at, to = at + foundLen;
+    int n, i, start = 0, room = ARRAYSIZE(excerpt->text) - 1;
+    for (n = 0; from > 0 && n < EXCERPT_BEFORE; n++)
+        for (from--; from > 0 && (message[from] & 0xC0) == 0x80; from--);
+    for (n = 0; to < len && n < EXCERPT_AFTER; n++)
+        for (to++; to < len && (message[to] & 0xC0) == 0x80; to++);
+    excerpt->cutBefore = from > 0;
+    excerpt->cutAfter = to < len;
+    n = at > from ? MultiByteToWideChar(CP_UTF8, 0, message + from, (int)(at - from), text, room) : 0;
+    for (i = n - 1; i >= 0; i--) {
+        const BOOL wide = text[i] == 0x3002 || text[i] == 0xFF01 || text[i] == 0xFF1F;   /* no space follows a Chinese or Japanese one */
+        if (!wide && !(wcschr(L".!?\x2026\x0964\x061F\x06D4", text[i]) && i + 1 < n && text[i + 1] == L' ')) continue;
+        for (start = i + 1; start < n && text[start] == L' '; start++);
+        excerpt->cutBefore = FALSE;
+        break;
+    }
+    if (excerpt->cutBefore)
+        for (i = 0; i < n && !start; i++)
+            if (text[i] == L' ') start = i + 1;
+    if (start) MoveMemory(text, text + start, (size_t)(n - start) * sizeof *text);
+    n -= start;
+    excerpt->words = n;
+    excerpt->wordsLength = MultiByteToWideChar(CP_UTF8, 0, message + at, (int)foundLen, text + n, room - n);
+    n += excerpt->wordsLength;
+    if (to > at + foundLen) n += MultiByteToWideChar(CP_UTF8, 0, message + at + foundLen, (int)(to - at - foundLen), text + n, room - n);
+    text[n] = 0;
 }
 
 /* ------------------------------------------------------------ drawing math */

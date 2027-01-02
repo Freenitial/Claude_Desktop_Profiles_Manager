@@ -446,6 +446,12 @@ static void TestShortcuts(void)
           !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --user-data-dir=\"C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work\"", &stockProfile) &&
           !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --type=relauncher --no-sandbox --- \"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" \"--user-data-dir=C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work\"", &stockProfile) &&
           !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --user-data-dir=\"C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work 2\"", &workProfile) && !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" ", &workProfile));
+    Check("a program started with nothing after it, as Windows restarts one",
+          !Core_CommandHasArguments(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" ") && !Core_CommandHasArguments(L"Claude.exe") &&
+          !Core_CommandHasArguments(L"") && !Core_CommandHasArguments(NULL));
+    Check("...and with something",
+          Core_CommandHasArguments(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --startup") &&
+          Core_CommandHasArguments(L"C:\\Claude.exe\tclaude://login"));
     Check("nor are the processes a running Claude has for itself",
           !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --type=crashpad-handler \"--user-data-dir=C:\\Users\\Zo\x00EB Martin\\AppData\\Roaming\\Claude-Work\"", &workProfile) &&
           !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --type=renderer", &stockProfile) && !Core_CommandOpensProfile(L"\"C:\\Program Files\\WindowsApps\\Claude_1\\app\\Claude.exe\" --type=relauncher", &stockProfile) &&
@@ -1040,8 +1046,137 @@ static void TestDrawingMath(void)
     }
 }
 
+/* What `line` of a transcript says: `expected` ("": nothing). */
+static void CheckSaid(const char *name, const char *line, const char *expected, BOOL fromUser)
+{
+    char out[2048];
+    CoreMessage message;
+    size_t length = strlen(line), said = Core_MessageText(line, length, out, length + 2, &message);
+    const BOOL ok = said == strlen(expected) && memcmp(out, expected, said) == 0 && (!said || message.fromUser == fromUser);
+    Check(name, ok);
+    if (!ok) printf("        said \"%.*s\", expected \"%s\"\n", (int)said, out, expected);
+}
+
+/* Where `typed` is in `text`, at `expected` ("-": nowhere), each place's length after it. */
+static void CheckFound(const char *name, const char *text, const WCHAR *typed, const char *expected)
+{
+    char found[256] = "";
+    CoreWords words;
+    size_t length = strlen(text), at = 0, n = 0;
+    if (Core_MakeWords(typed, &words))
+        while ((at = Core_FindWords(text, length, at, &words, &n)) < length) {
+            StringCchPrintfA(found + strlen(found), ARRAYSIZE(found) - strlen(found), "%s%u:%u", found[0] ? " " : "", (unsigned)at, (unsigned)n);
+            at += n;
+        }
+    Check(name, strcmp(found[0] ? found : "-", expected) == 0);
+    if (strcmp(found[0] ? found : "-", expected) != 0) printf("        found %s, expected %s\n", found, expected);
+}
+
+/* The piece shown around `typed` in `message`, the words between [ ], with "..." where it is cut. */
+static void CheckExcerpt(const char *name, const char *message, const WCHAR *typed, const WCHAR *expected)
+{
+    WCHAR shown[1400];
+    CoreExcerpt excerpt;
+    CoreWords words;
+    size_t length = strlen(message), n = 0, at = Core_MakeWords(typed, &words) ? Core_FindWords(message, length, 0, &words, &n) : length;
+    if (at == length) {
+        Check(name, FALSE);
+        return;
+    }
+    Core_Excerpt(message, length, at, n, &excerpt);
+    StringCchPrintfW(shown, ARRAYSIZE(shown), L"%s%.*s[%.*s]%s%s", excerpt.cutBefore ? L"..." : L"", excerpt.words, excerpt.text, excerpt.wordsLength,
+                     excerpt.text + excerpt.words, excerpt.text + excerpt.words + excerpt.wordsLength, excerpt.cutAfter ? L"..." : L"");
+    CheckStr(name, expected, shown);
+}
+
+static void TestConversationText(void)
+{
+    static char longText[3000];
+    CoreMessage message;
+    CoreWords words;
+    CoreExcerpt excerpt;
+    char out[256];
+    size_t i, n = 0;
+    CheckSaid("said: the user's message", "{\"parentUuid\":null,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix the invoice\"},\"uuid\":\"u\"}", "Fix the invoice", TRUE);
+    CheckSaid("said: Claude's answer, its type after it", "{\"message\":{\"model\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"It is done.\"}]},\"type\":\"assistant\"}", "It is done.", FALSE);
+    CheckSaid("said: several parts of one message", "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"image\",\"source\":{\"data\":\"AAAA\"}},{\"type\":\"text\",\"text\":\"two\"}]}}", "one two", TRUE);
+    CheckSaid("said: a message sent while Claude works", "{\"type\":\"attachment\",\"attachment\":{\"type\":\"queued_command\",\"prompt\":\"wait\",\"commandMode\":\"prompt\"}}", "wait", TRUE);
+    CheckSaid("said: one with a picture", "{\"type\":\"attachment\",\"attachment\":{\"type\":\"queued_command\",\"commandMode\":\"prompt\",\"prompt\":[{\"type\":\"text\",\"text\":\"see\"}]}}", "see", TRUE);
+    CheckSaid("said: not Claude Code's own notice", "{\"type\":\"attachment\",\"attachment\":{\"type\":\"queued_command\",\"prompt\":\"x\",\"commandMode\":\"task-notification\"}}", "", TRUE);
+    CheckSaid("said: not another one's message", "{\"type\":\"attachment\",\"attachment\":{\"prompt\":\"x\",\"commandMode\":\"prompt\",\"isMeta\":true}}", "", TRUE);
+    CheckSaid("said: not a tool's result", "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"tool_use_id\":\"t\",\"type\":\"tool_result\",\"content\":\"Fix\"}]}}", "", TRUE);
+    CheckSaid("said: nor one written the other way", "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":[{\"type\":\"text\",\"text\":\"Fix\"}]}]}}", "", TRUE);
+    CheckSaid("said: not a tool's call nor a thought", "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\"},{\"type\":\"tool_use\",\"input\":{\"text\":\"no\"}},{\"type\":\"text\",\"text\":\"yes\"}]}}", "yes", FALSE);
+    CheckSaid("said: not what Claude Code adds by itself", "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"content\":\"x\"}}", "", TRUE);
+    CheckSaid("said: nor its summary of what came before", "{\"type\":\"user\",\"message\":{\"content\":\"x\"},\"isVisibleInTranscriptOnly\":true,\"isCompactSummary\":true}", "", TRUE);
+    CheckSaid("said: nor an error", "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"API Error\"}]},\"isApiErrorMessage\":true}", "", FALSE);
+    CheckSaid("said: a flag that is off changes nothing", "{\"isSidechain\":false,\"type\":\"user\",\"message\":{\"content\":\"x\"},\"isMeta\":false}", "x", TRUE);
+    CheckSaid("said: not another record", "{\"type\":\"summary\",\"message\":{\"content\":\"x\"}}", "", TRUE);
+    CheckSaid("said: notes between tags are not the user's", "{\"type\":\"user\",\"message\":{\"content\":\"<task-notification>done</task-notification>\"}}", "", TRUE);
+    CheckSaid("said: nor commands", "{\"type\":\"user\",\"message\":{\"content\":\"\\n<command-name>/clear</command-name>\"}}", "", TRUE);
+    CheckSaid("said: nor an interruption", "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user for tool use]\"}]}}", "", TRUE);
+    CheckSaid("said: HTML is", "{\"type\":\"user\",\"message\":{\"content\":\"<div>why?</div>\"}}", "<div>why?</div>", TRUE);
+    CheckSaid("said: in Claude's answer, any tag is", "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"<my-tag>\"}]}}", "<my-tag>", FALSE);
+    CheckSaid("said: a reminder goes, the words stay", "{\"type\":\"user\",\"message\":{\"content\":\"<system-reminder>\\nx\\n</system-reminder>\\nhello <system-reminder>y</system-reminder>there\"}}", "hello there", TRUE);
+    CheckSaid("said: pasted words without their tags", "{\"type\":\"user\",\"message\":{\"content\":\"<pasted_content id=\\\"1\\\">abc</pasted_content> why\"}}", "abc why", TRUE);
+    CheckSaid("said: on one line, without what lays it out", "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"## The **plan**\\n\\n| a | b |\\n|---|---|\\n- run `npm test`\\n---\\n\\tend  \"}]}}", "The plan | a | b | - run npm test end", FALSE);
+    CheckSaid("said: a # or a * that means something stays", "{\"type\":\"user\",\"message\":{\"content\":\"#include C# a * b #1\"}}", "#include C# a * b #1", TRUE);
+    CheckSaid("said: escapes, and French's no-break spaces", "{\"type\":\"user\",\"message\":{\"content\":\"C:\\\\a \\\"b\\\" \\u00e9t\\u00e9 3\\u202f000 \xC2\xAB\xC2\xA0oui\xC2\xA0\xC2\xBB\"}}", "C:\\a \"b\" \xC3\xA9t\xC3\xA9 3 000 \xC2\xAB oui \xC2\xBB", TRUE);
+    CheckSaid("said: a string that looks like a member is not one", "{\"type\":\"user\",\"message\":{\"content\":\"\\\"content\\\":[{\\\"tool_use_id\\\"\"}}", "\"content\":[{\"tool_use_id\"", TRUE);
+    CheckSaid("said: nothing in a cut line", "{\"type\":\"user\",\"message\":{\"content\":\"Fix the", "", TRUE);
+    CheckSaid("said: nothing in an empty one", "", "", TRUE);
+    Check("said: when", Core_MessageText("{\"type\":\"user\",\"timestamp\":\"1970-01-01T00:00:02.500Z\",\"message\":{\"content\":\"x\"}}", 82, out, sizeof out, &message) == 1 && message.time == 2000);
+    {
+        static const char line[] = "{\"type\":\"user\",\"uuid\":\"0cc19ef1-a672-4Fab-800b-0e8d0c72f42c\",\"message\":{\"content\":\"x\"}}";
+        static const char odd[] = "{\"type\":\"user\",\"uuid\":\"0cc19ef1-a672-4fab-800b-0e8d0c72f42z\",\"message\":{\"content\":\"x\"}}";
+        static const GUID expected = { 0x0cc19ef1, 0xa672, 0x4fab, { 0x80, 0x0b, 0x0e, 0x8d, 0x0c, 0x72, 0xf4, 0x2c } }, none = { 0 };
+        Check("said: which message", Core_MessageText(line, sizeof line - 1, out, sizeof out, &message) == 1 && memcmp(&message.id, &expected, sizeof expected) == 0);
+        Check("said: an id that is none", Core_MessageText(odd, sizeof odd - 1, out, sizeof out, &message) == 1 && memcmp(&message.id, &none, sizeof none) == 0);
+    }
+
+    CheckFound("words: in capitals or not", "Invoice, INVOICE and invoices", L"invoice", "0:7 9:7 21:7");
+    CheckFound("words: accents too", "\xC3\x89t\xC3\xA9 et \xC3\xA9T\xC3\x89", L"\x00C9t\x00E9", "0:5 9:5");
+    CheckFound("words: an accent is another letter", "ete", L"\x00E9t\x00E9", "-");
+    CheckFound("words: typed on several spaces", "the invoice total", L"  invoice \t total ", "4:13");
+    CheckFound("words: a French number", "about 3 000 files", L"3\x202F" L"000", "6:5");
+    CheckFound("words: without their marks", "the plan", L"**plan**", "4:4");
+    CheckFound("words: Cyrillic in capitals", "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82", L"\x043F\x0440\x0438\x0432\x0435\x0442", "0:12");
+    CheckFound("words: Chinese", "\xE5\x8F\x91\xE7\xA5\xA8\xE5\x92\x8C\xE5\x8F\x91\xE7\xA5\xA8", L"\x53D1\x7968", "0:6 9:6");
+    CheckFound("words: a symbol of two units", "a \xF0\x9F\x98\x80 b", L"\xD83D\xDE00", "2:4");
+    CheckFound("words: one after the other, never one over the other", "aaaa", L"aa", "0:2 2:2");
+    CheckFound("words: a path", "in C:\\Users\\Me", L"c:\\users", "3:8");
+    CheckFound("words: longer than the text", "ab", L"abc", "-");
+    Check("words: nothing typed", !Core_MakeWords(L"", &words) && !Core_MakeWords(L"  \t ", &words) && !Core_MakeWords(L"**", &words));
+    for (i = 0; i < sizeof out - 1; i++) out[i] = 'x';
+    {
+        WCHAR typed[200];
+        for (i = 0; i < ARRAYSIZE(typed) - 1; i++) typed[i] = 0x4E00;
+        typed[i] = 0;
+        Check("words: more than can be looked for: their beginning", Core_MakeWords(typed, &words) && words.count == CORE_WORDS_MAX);
+    }
+
+    CheckExcerpt("excerpt: a short message, whole", "so the invoice shows it", L"INVOICE", L"so the [invoice] shows it");
+    CheckExcerpt("excerpt: from the start of the sentence", "First one. Then the invoice. And more", L"invoice", L"Then the [invoice]. And more");
+    CheckExcerpt("excerpt: a point inside a name ends nothing", "see app.exe then", L"then", L"see app.exe [then]");
+    CheckExcerpt("excerpt: a Chinese sentence", "\xE5\xA5\xBD\xE3\x80\x82\xE5\x8F\x91\xE7\xA5\xA8", L"\x53D1\x7968", L"[\x53D1\x7968]");
+    for (i = 0; i + 5 <= sizeof longText - 1; i += 5) CopyMemory(longText + i, "word ", 5);
+    CopyMemory(longText + 1500, "invoice ", 8);
+    Check("excerpt: of a long message, a piece cut at whole words",
+          Core_MakeWords(L"invoice", &words) && (i = Core_FindWords(longText, sizeof longText - 1, 0, &words, &n)) == 1500 &&
+          (Core_Excerpt(longText, sizeof longText - 1, i, n, &excerpt), excerpt.cutBefore && excerpt.cutAfter && wcsncmp(excerpt.text, L"word word", 9) == 0 &&
+           excerpt.words > 60 && excerpt.words <= 120 && excerpt.wordsLength == 7 && wcsncmp(excerpt.text + excerpt.words, L"invoice ", 8) == 0 &&
+           wcslen(excerpt.text) < (size_t)excerpt.words + 7 + 301));
+    for (i = 0; i + 4 <= sizeof longText - 1; i += 4) CopyMemory(longText + i, "\xF0\x9F\x98\x80", 4);
+    CopyMemory(longText + 1500, "!abc", 4);
+    Check("excerpt: of two-unit symbols, nothing cut in half nor too long",
+          Core_MakeWords(L"abc", &words) && (i = Core_FindWords(longText, sizeof longText / 4 * 4, 0, &words, &n)) == 1501 &&
+          (Core_Excerpt(longText, sizeof longText / 4 * 4, i, n, &excerpt), excerpt.text[0] == 0xD83D && IS_LOW_SURROGATE(excerpt.text[wcslen(excerpt.text) - 1]) &&
+           wcslen(excerpt.text) == 119 * 2 + 1 + 3 + 300 * 2));
+}
+
 int wmain(void)
 {
+    TestConversationText();
     TestSessionEntries();
     TestSessionEdits();
     TestDrawingMath();

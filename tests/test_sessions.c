@@ -4,8 +4,9 @@
  * read (sessionstore.c); copies, changes waiting for a running profile,
  * removals, every conversation of the PC, their sizes and the deletion of
  * several at once, with a stand-in for the Recycle Bin (sessionedit.c); paths past MAX_PATH; reads cancelled or made at once;
- * the sessions view's background snapshots (sessions.c); the latest sessions
- * in a profile's taskbar menu, with a stand-in for Windows' list (recent.c).
+ * the sessions view's background snapshots (sessions.c); what the sessions
+ * say, searched (sessiontext.c); the latest sessions in a profile's taskbar
+ * menu, with a stand-in for Windows' list (recent.c).
  * Built and run by build.cmd; exits non-zero when a check fails.
  */
 #include "../src/app.h"
@@ -17,6 +18,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <stdio.h>
+#include <winioctl.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -3079,6 +3081,214 @@ static void TestBackgroundView(const ProfileList *profiles)
 #define RECENT_WAIT_MS  5000        /* at most, for a follower to write */
 #define RECENT_STILL_MS 600         /* long enough for a follower that had something to write */
 
+/* -------------------------------------------------- what the sessions say */
+
+static const WCHAR *const g_saidIds[6] = {
+    L"5a1d0000-0000-4000-8000-000000000001", L"5a1d0000-0000-4000-8000-000000000002", L"5a1d0000-0000-4000-8000-000000000003",
+    L"5a1d0000-0000-4000-8000-000000000004", L"5a1d0000-0000-4000-8000-000000000005", L"5a1d0000-0000-4000-8000-000000000006"
+};
+
+/* A message as Claude Code writes it: number `message`, said that many
+ * minutes after noon. */
+static void SayLine(char *line, size_t size, BOOL user, int message, const char *words, const char *extra)
+{
+    StringCchPrintfA(line, size, "{\"type\":\"%s\",\"uuid\":\"00000000-0000-4000-8000-0000000000%02d\",\"timestamp\":\"2027-01-01T12:%02d:00.000Z\"%s,"
+                                 "\"message\":{\"role\":\"%s\",\"content\":%s%s%s}}\n",
+                     user ? "user" : "assistant", message, message, extra, user ? "user" : "assistant",
+                     user ? "\"" : "[{\"type\":\"text\",\"text\":\"", words, user ? "\"" : "\"}]");
+}
+
+static BOOL SaidPath(const WCHAR *projects, int session, WCHAR *out, size_t cch)
+{
+    return SUCCEEDED(StringCchPrintfW(out, cch, L"%s\\said\\%s.jsonl", projects, g_saidIds[session]));
+}
+
+/* `text` written at `at` in an existing file; at its end with -1. */
+static BOOL WriteAt(const WCHAR *path, LONGLONG at, const char *text)
+{
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    LARGE_INTEGER to;
+    DWORD length = (DWORD)strlen(text), written = 0;
+    BOOL ok;
+    to.QuadPart = max(at, 0);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    ok = SetFilePointerEx(file, to, NULL, at < 0 ? FILE_END : FILE_BEGIN) && WriteFile(file, text, length, &written, NULL) && written == length;
+    CloseHandle(file);
+    return ok;
+}
+
+/* The search of `words` in the sessions `rows`, to its end; whether each step
+ * told of the sessions in their order. */
+static BOOL SearchSaid(HWND window, const WCHAR *words, const SessionSet *set, const int *rows, int count)
+{
+    ULONGLONG deadline = GetTickCount64() + 20000;
+    int known = 0, progress = 0;
+    MSG message;
+    if (!SessionText_Start(window, words, set, rows, count)) return FALSE;
+    while (progress < 1000) {
+        ULONGLONG now = GetTickCount64();
+        while (PeekMessageW(&message, window, WM_APP_SESSIONS_TEXT, WM_APP_SESSIONS_TEXT, PM_REMOVE)) {
+            int before = known, was = progress;
+            known = SessionText_Known(&progress);
+            if (known < before || known > count || progress < was) return FALSE;
+        }
+        if (now >= deadline) return FALSE;
+        if (progress < 1000) MsgWaitForMultipleObjectsEx(0, NULL, (DWORD)(deadline - now), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+    return known == count;
+}
+
+/* Session `session` shows place `place` of `places`, in message `said`, whose
+ * piece shown starts with `words`. */
+static BOOL ShowsSaid(int session, int place, int places, int said, const WCHAR *words)
+{
+    CoreExcerpt excerpt;
+    CoreMessage message;
+    int is, of;
+    return SessionText_Place(g_saidIds[session], &is, &of) && is == place && of == places &&
+           SessionText_Shown(g_saidIds[session], &excerpt, &message) && message.id.Data4[7] == (BYTE)((said / 10) << 4 | said % 10) &&
+           wcsncmp(excerpt.text, words, wcslen(words)) == 0;
+}
+
+static BOOL IsSaid(int session, int places)
+{
+    int is, of;
+    return places ? SessionText_Place(g_saidIds[session], &is, &of) && of == places : !SessionText_Place(g_saidIds[session], &is, &of);
+}
+
+/* A transcript of 100 MB, zeros but for the messages at the places where it
+ * is cut for the threads: one over the first cut, one that starts right at
+ * the second, and the two sides of a line longer than a piece. */
+static BOOL WriteLargeTranscript(const WCHAR *path)
+{
+    const LONGLONG cut = 32 * 1024 * 1024;
+    char line[512];
+    HANDLE file;
+    DWORD got;
+    BOOL ok;
+    if (!Save(path, "") || (file = CreateFileW(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL)) == INVALID_HANDLE_VALUE) return FALSE;
+    DeviceIoControl(file, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &got, NULL);   /* faster, no more */
+    CloseHandle(file);
+    SayLine(line, sizeof line, TRUE, 1, "pebble one", "");
+    ok = WriteAt(path, 0, line);
+    SayLine(line, sizeof line, FALSE, 2, "pebble two", "");
+    ok = ok && WriteAt(path, cut - 41, "\n") && WriteAt(path, cut - 40, line);
+    SayLine(line, sizeof line, TRUE, 3, "pebble three", "");
+    ok = ok && WriteAt(path, 2 * cut - 1, "\n") && WriteAt(path, 2 * cut, line);
+    SayLine(line, sizeof line, FALSE, 4, "pebble four", "");
+    return ok && WriteAt(path, 3 * cut + 4096, "\n") && WriteAt(path, 3 * cut + 4097, line);
+}
+
+static void TestTextSearch(const WCHAR *projects)
+{
+    static const WCHAR *const shared[] = { L"5a1d0000-0000-4000-8000-0000000000a1", L"5a1d0000-0000-4000-8000-0000000000a2" };
+    ProfileList profiles;
+    SessionSet set;
+    WCHAR entries[MAX_PATH], path[MAX_PATH], other[MAX_PATH];
+    char text[4096], line[512], extra[256];
+    HWND window = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    CoreExcerpt excerpt;
+    CoreMessage message;
+    const WCHAR *key;
+    int rows[6], i, progress;
+    BOOL ready;
+    ZeroMemory(&profiles, sizeof profiles);
+    profiles.count = 1;
+    ready = window && PrepareProfile(&profiles.items[0], L"Said", L"said\\profile", g_accountId, g_organizationId, entries, ARRAYSIZE(entries));
+
+    /* Session 0 went on from two transcripts; the first message of each is the copy of one before it. */
+    StringCchPrintfA(extra, sizeof extra, ",\"priorCliSessionIds\":[\"%ls\",\"%ls\"]", shared[0], shared[1]);
+    ready = ready && WriteEntry(entries, g_saidIds[0], extra);
+    SayLine(text, sizeof text, TRUE, 1, "Oldest: the harbor at night", "");
+    ready = ready && SUCCEEDED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\said\\%s.jsonl", projects, shared[0])) && Save(path, text);
+    SayLine(line, sizeof line, FALSE, 2, "Older: no boat", "");
+    StringCchCatA(text, sizeof text, line);
+    SayLine(line, sizeof line, TRUE, 3, "Old: another **harbor**", "");
+    StringCchCatA(text, sizeof text, line);
+    ready = ready && SUCCEEDED(StringCchPrintfW(other, ARRAYSIZE(other), L"%s\\said\\%s.jsonl", projects, shared[1])) && Save(other, text);
+    SayLine(text, sizeof text, TRUE, 3, "Old: another **harbor**", "");
+    SayLine(line, sizeof line, FALSE, 4, "New: harbor, then harbor", "");
+    StringCchCatA(text, sizeof text, line);
+    ready = ready && SaidPath(projects, 0, path, ARRAYSIZE(path)) && Save(path, text);
+
+    /* Session 1: the word only where nobody says it. */
+    SayLine(text, sizeof text, TRUE, 1, "harbor", ",\"isMeta\":true");
+    StringCchCatA(text, sizeof text, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"tool_use_id\":\"t\",\"type\":\"tool_result\",\"content\":\"harbor\"}]}}\n"
+                                     "{\"type\":\"summary\",\"summary\":\"harbor\"}\n");
+    ready = ready && WriteEntry(entries, g_saidIds[1], "") && SaidPath(projects, 1, path, ARRAYSIZE(path)) && Save(path, text);
+
+    /* Session 2: its last line is still being written. */
+    SayLine(text, sizeof text, TRUE, 1, "A harbor kept", "");
+    SayLine(line, sizeof line, FALSE, 2, "A harbor to come", "");
+    StringCchCatA(text, sizeof text, line);
+    text[strlen(text) - 30] = 0;
+    ready = ready && WriteEntry(entries, g_saidIds[2], "") && SaidPath(projects, 2, path, ARRAYSIZE(path)) && Save(path, text);
+
+    /* Session 3: a long one. Session 4 went on from a transcript that session 0 has too. Session 5 has none of its own. */
+    ready = ready && WriteEntry(entries, g_saidIds[3], "") && SaidPath(projects, 3, path, ARRAYSIZE(path)) && WriteLargeTranscript(path);
+    StringCchPrintfA(extra, sizeof extra, ",\"priorCliSessionIds\":[\"%ls\",\"%ls\"]", shared[0], g_saidIds[1]);
+    SayLine(text, sizeof text, TRUE, 9, "nothing here", "");
+    ready = ready && WriteEntry(entries, g_saidIds[4], extra) && SaidPath(projects, 4, path, ARRAYSIZE(path)) && Save(path, text) &&
+            WriteEntry(entries, g_saidIds[5], "") && SessionStore_LoadProfiles(&set, &profiles);
+    Check("search fixtures ready", ready);
+    if (!ready) return;
+    for (i = 0; i < 6; i++) {
+        rows[i] = FindRow(&set, g_saidIds[i]);
+        Check("each session of the search is listed", rows[i] >= 0);
+    }
+
+    Check("nothing typed starts no search", !SessionText_Start(window, L"  ", &set, rows, 6) && SessionText_Known(&progress) == 0);
+    /* Session 5 has no transcript: it is not among the answers. */
+    Check("the search tells of each session once, in the order given", SearchSaid(window, L"harbor", &set, rows, 5));
+    for (i = 0; i < 5; i++) Check("an answer is the session's in its place", SessionText_Places(i, &key) == (i == 0 ? 4 : i == 2 ? 1 : 0) && wcscmp(key, g_saidIds[i]) == 0);
+    Check("a message in several transcripts is found once, and the last place is shown", ShowsSaid(0, 4, 4, 4, L"New: harbor, then harbor"));
+    Check("the words shown are the ones of the place, not the first of the message",
+          SessionText_Shown(g_saidIds[0], &excerpt, &message) && excerpt.words == 18 && excerpt.wordsLength == 6 && !message.fromUser && message.time == 1798804 * 1000000ULL + 1040000);
+    Check("the place before is in the same message", SessionText_Step(g_saidIds[0], -1) && ShowsSaid(0, 3, 4, 4, L"New: harbor") &&
+          SessionText_Shown(g_saidIds[0], &excerpt, &message) && excerpt.words == 5);
+    Check("then the ones of the older transcripts, in the order they were said",
+          SessionText_Step(g_saidIds[0], -1) && ShowsSaid(0, 2, 4, 3, L"Old: another harbor") && SessionText_Step(g_saidIds[0], -1) && ShowsSaid(0, 1, 4, 1, L"Oldest: the harbor at night"));
+    Check("there is none before the first one", !SessionText_Step(g_saidIds[0], -1) && IsSaid(0, 4));
+    Check("a step forth goes back to the later ones", SessionText_Step(g_saidIds[0], 1) && ShowsSaid(0, 2, 4, 3, L"Old: another harbor"));
+    Check("what a tool, a summary or a note says is not found", IsSaid(1, 0) && !SessionText_Step(g_saidIds[1], -1) && !SessionText_Shown(g_saidIds[1], &excerpt, &message));
+    Check("a line still being written is not read", ShowsSaid(2, 1, 1, 1, L"A harbor kept"));
+    Check("there is none after the last one", !SessionText_Step(g_saidIds[2], 1));
+    Check("a transcript that two sessions went on from is the first one's", IsSaid(4, 0));
+
+    /* The other way round, that transcript is session 4's; session 0 has a copy of its message in another one. */
+    i = rows[0];
+    rows[0] = rows[4];
+    rows[4] = i;
+    Check("the sessions can come in another order", SearchSaid(window, L"HARBOR at", &set, rows, 5) && SessionText_Places(0, &key) == 1 && wcscmp(key, g_saidIds[4]) == 0);
+    Check("the words are looked for together, in any case", ShowsSaid(4, 1, 1, 1, L"Oldest: the harbor at night") && ShowsSaid(0, 1, 1, 1, L"Oldest: the harbor at night") && IsSaid(2, 0));
+
+    Check("a transcript cut for the threads is searched whole", SearchSaid(window, L"pebble", &set, &rows[3], 1) && ShowsSaid(3, 4, 4, 4, L"pebble four"));
+    Check("the message over a cut is found once", SessionText_Step(g_saidIds[3], -1) && ShowsSaid(3, 3, 4, 3, L"pebble three") &&
+          SessionText_Step(g_saidIds[3], -1) && ShowsSaid(3, 2, 4, 2, L"pebble two") && SessionText_Step(g_saidIds[3], -1) && ShowsSaid(3, 1, 4, 1, L"pebble one"));
+
+    /* What was read is changed in place: what is kept of it is searched, and only the rest of the file is read. */
+    ready = SaidPath(projects, 2, path, ARRAYSIZE(path));
+    SayLine(line, sizeof line, TRUE, 1, "A forest now.", "");
+    ready = ready && WriteAt(path, 0, line);
+    SayLine(line, sizeof line, FALSE, 2, "A harbor to come", "");
+    ready = ready && WriteAt(path, -1, line + strlen(line) - 30);
+    Check("a transcript is added to", ready);
+    Check("the next search reads only what was added", SearchSaid(window, L"harbor", &set, &rows[2], 1) && ShowsSaid(2, 2, 2, 2, L"A harbor to come") &&
+          SessionText_Step(g_saidIds[2], -1) && ShowsSaid(2, 1, 2, 1, L"A harbor kept"));
+    SayLine(text, sizeof text, TRUE, 7, "A harbor again", "");
+    Check("a transcript that got shorter is read again", Save(path, text) && SearchSaid(window, L"harbor", &set, &rows[2], 1) && ShowsSaid(2, 1, 1, 7, L"A harbor again"));
+    Check("a transcript that is gone has no answer of its own", DeleteFileW(path) && SearchSaid(window, L"harbor", &set, &rows[2], 1) && IsSaid(2, 0));
+
+    SessionText_Free();   /* so that the next one has everything to read */
+    Check("a search can be stopped while it reads", SessionText_Start(window, L"pebble", &set, rows, 5));
+    SessionText_Stop();
+    Check("a search stopped knows nothing", SessionText_Known(&progress) == 0 && IsSaid(3, 0));
+    Check("and another one can start", SearchSaid(window, L"pebble", &set, rows, 5) && IsSaid(3, 4));
+    SessionText_Free();
+    SessionStore_Free(&set);
+    DestroyWindow(window);
+}
+
 static void ResetMenu(void)
 {
     if (g_menu.takenOff) IObjectArray_Release(g_menu.takenOff);
@@ -3502,6 +3712,7 @@ int wmain(int argc, WCHAR **argv)
             TestBackgroundView(&profiles);
             TestIndexedSessions();
             TestGroupAliases();
+            TestTextSearch(projects);
             TestRecentSessions(projects);
         }
         Check("nothing outside the fixture was given to the Recycle Bin", !g_recycle.escaped);

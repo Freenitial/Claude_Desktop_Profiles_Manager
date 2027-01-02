@@ -29,7 +29,6 @@ static void ProfileKey(const WCHAR *folder, WCHAR *out, size_t cch)
 #define MOVED_DATA_LABEL  L"%LOCALAPPDATA%\\" MOVED_DATA_PARENT
 #define CLAUDE_INSTALL_ID L"ant-did"          /* in every data folder Claude has run on */
 #define MOVE_RECORD       L".user-data-"      /* .user-data-<what>.<package>: Claude's notes on a move */
-#define CLAUDE_LOCK_FILE  L"lockfile"
 
 static BOOL HasMoveRecord(const WCHAR *dir, const WCHAR *what, const WCHAR *package)
 {

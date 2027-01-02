@@ -16,6 +16,7 @@ Unofficial tool, not affiliated with Anthropic.
 - **Start menu** - Add a profile to the Start menu, or take it out, in one click
 - **Open at sign-in** - Any profile can open when you sign in to Windows, not only the one the regular Claude icon opens
 - **Claude Code sessions** - The manager shows each profile's Code sessions by folder and where each one is listed; open a session in any profile, share it with another one or copy it there, rename it, star it or remove it per profile, or delete it everywhere. Changes to a profile that is open are made when it closes
+- **Search in conversations** - Find a session by its title, or by what was said in it
 - **Clean up** - Every Claude Code conversation of the PC in one list, the largest first, even those no profile shows: tick the ones you no longer need, and they go to the Recycle Bin with all their files
 - **Twelve languages** - The manager follows your Windows language, or the one you pick in its Language menu
 - **Settings copy** - Give a profile the MCP servers, notification-area icon, hardware acceleration setting, language and theme of another one
@@ -51,11 +52,10 @@ How it works: see [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 
 - The regular Claude icon always opens Main, with Claude's plain taskbar button until Claude Desktop Profiles Manager opens it or sends it a link. Main is Claude's own data folder (`%APPDATA%\Claude`, or `%LOCALAPPDATA%\Claude-Data` on recent installations); the others live in `%APPDATA%\Claude-<name>` and open from their shortcuts
 - Cowork runs in one profile at a time: its virtual machine is shared by the whole PC
-- Claude Desktop settings (theme, language, notification-area icon, MCP servers, extensions) belong to each profile; Claude Code settings and memory (`%USERPROFILE%\.claude`) are shared by every profile
 - Claude Desktop Profiles Manager asks GitHub for the latest release when its window opens, at most every 4 hours, and when a profile opens, at most once a day
 - A profile shows its icon in the notification area while Claude's own **System tray** setting is on for that profile
-- When Claude updates itself, it closes every open profile: they open again once the update is installed, with their badge and colors (Windows also reopens Main, even if it was closed)
-- Tested with Claude Desktop 20.3155.2. A Claude update can break something until this tool is updated too
+- When Claude updates itself, it closes every open profile: they open again once the update is installed, with their badge and colors, and a closed one stays closed
+- Tested with Claude Desktop 20.10192.1. A Claude update can break something until this tool is updated too
 
 ## Troubleshooting
 

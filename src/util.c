@@ -474,6 +474,17 @@ BOOL Util_SaveFile(const WCHAR *path, const char *data, size_t length, const Pro
     return ok;
 }
 
+/* NULL without a taskbar. Another program can have a window of its class (a
+ * status bar, say), without its parts. */
+HWND Util_Taskbar(void)
+{
+    HWND taskbar = NULL;
+    do {
+        taskbar = FindWindowExW(NULL, taskbar, TASKBAR_WINDOW_CLASS, NULL);
+    } while (taskbar && !FindWindowExW(taskbar, NULL, TASKBAR_BANDS_CLASS, NULL));
+    return taskbar;
+}
+
 /* A named lock shared by the program's processes, waited for `milliseconds`
  * at most: what an owner that ended left is whole (files and values are
  * replaced in one step). NULL, with the last error, when it cannot be had. */

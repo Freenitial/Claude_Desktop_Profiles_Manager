@@ -22,7 +22,7 @@
 #define WM_APP_SELECTION       (WM_APP + 9)   /* the list selection changed */
 #define WM_APP_SHORTCUTS       (WM_APP + 10)  /* the desktop, Start menu or taskbar pins folder changed */
 #define WM_APP_OUTSIDE         (WM_APP + 11)  /* something the window shows changed outside it (g_outside) */
-#define WM_APP_SHORTCUTS_CHECK (WM_APP + 14)  /* once for a burst of WM_APP_SHORTCUTS (12 and 13 are the sessions view's) */
+#define WM_APP_SHORTCUTS_CHECK (WM_APP + 14)  /* once for a burst of WM_APP_SHORTCUTS (12, 13 and 15 are the sessions view's) */
 
 #define ROW_ICON_DIPS         24   /* a taskbar button's icon size, so the initial shows in the row's badge */
 #define GROUP_BADGE_GAP_DIPS  5    /* between the "Shortcuts for" badge and its text */
@@ -1736,6 +1736,9 @@ static INT_PTR CALLBACK MainProc(HWND dialog, UINT message, WPARAM wp, LPARAM lp
         return TRUE;
     }
 
+    case WM_APP_SESSIONS_TEXT:
+        SessionsView_Text();
+        return TRUE;
     case WM_APP_SESSIONS:
         if (!StateChangesBlocked()) SessionsView_Reload();
         return TRUE;

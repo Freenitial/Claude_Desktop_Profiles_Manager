@@ -3727,6 +3727,39 @@ static void TestTallViewWheel(void)
     DestroyWindow(view);
 }
 
+typedef struct MenuRequest { HWND from; int count; } MenuRequest;
+
+static LRESULT CALLBACK CountMenus(HWND host, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR reference)
+{
+    MenuRequest *request = (MenuRequest *)reference;
+    (void)id;
+    if (message == WM_CONTEXTMENU) {
+        request->from = (HWND)wp;
+        request->count++;
+        return 0;
+    }
+    return DefSubclassProc(host, message, wp, lp);
+}
+
+/* A menu asked for in a control (the keyboard's menu key) is the control's
+ * for the dialog, as without a view. */
+static void TestMenuFromView(void)
+{
+    HWND host = ThemedHost(), tree, view;
+    MenuRequest request = { 0 };
+    tree = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_NOHSCROLL, 10, 10, 200, 150, host, NULL, GetModuleHandleW(NULL), NULL);
+    if (!tree) {
+        Check("menu in a view: tree created", FALSE);
+        return;
+    }
+    view = Theme_SmoothView(tree);
+    SetWindowSubclass(host, CountMenus, 1, (DWORD_PTR)&request);
+    SendMessageW(tree, WM_CONTEXTMENU, (WPARAM)tree, (LPARAM)-1);
+    Check("menu in a view: the dialog gets it once, from the control", request.count == 1 && request.from == tree);
+    RemoveWindowSubclass(host, CountMenus, 1);
+    DestroyWindow(view);
+}
+
 /* A control already too tall for a view when it gets one (its size in the
  * view unchanged) keeps the scroll bar it showed: it scrolls itself. */
 static void TestTallControlGivenView(void)
@@ -4591,6 +4624,111 @@ static void TestTreeGlyph(void)
     DestroyWindow(tree);
 }
 
+/* The arrows of a row, on each color of row: seen at rest, faint when they
+ * lead nowhere, in a box only under the mouse or pressed, and in its middle.
+ * A text to click reads on all of them. */
+static void TestRowButtons(void)
+{
+    static const struct { ThemeColor over; const char *name; } kRows[] = {
+        { THEME_FIELD, "a row" }, { THEME_PALE_BLUE, "a row under the mouse" }, { THEME_MAIN_BLUE, "a selected row" }
+    };
+    static const UINT kStates[] = { 0, THEME_BUTTON_DISABLED, THEME_BUTTON_HOT, THEME_BUTTON_PRESSED };
+    HWND host = ThemedHost();
+    const int side = MulDiv(21, (int)GetDpiForWindow(host), 96);
+    RECT box = { 2, 2, 2 + side, 2 + side };
+    size_t row, state;
+    int icon;
+    for (row = 0; row < ARRAYSIZE(kRows); row++) {
+        const COLORREF over = Theme_Color(kRows[row].over);
+        char name[160];
+        for (icon = THEME_ICON_UP; icon <= THEME_ICON_DOWN; icon++) {
+            Canvas drawn[ARRAYSIZE(kStates)] = { 0 };
+            RECT ink = { 0 };
+            BOOL ready = TRUE;
+            for (state = 0; state < ARRAYSIZE(kStates); state++) {
+                ready = CanvasOpen(&drawn[state], side + 4, side + 4, over) && ready;
+                if (ready) Theme_DrawRowButton(host, drawn[state].dc, &box, (ThemeIcon)icon, kStates[state], Theme_Color(THEME_TEXT), over);
+            }
+            GdiFlush();
+            StringCchPrintfA(name, ARRAYSIZE(name), "row button: on %s, the arrow %s", kRows[row].name, icon == THEME_ICON_UP ? "up" : "down");
+            if (ready && InkBox(&drawn[0], 0, 0, side + 4, side + 4, over, &ink)) {
+                const int across = ink.left + ink.right - box.left - box.right, height = ink.top + ink.bottom - box.top - box.bottom;
+                const COLORREF middle[2] = { PixelAt(&drawn[2], box.left + 3, (box.top + box.bottom) / 2), PixelAt(&drawn[3], box.left + 3, (box.top + box.bottom) / 2) };
+                Check(name, abs(across) <= 2 && abs(height) <= 3 && ink.right - ink.left > ink.bottom - ink.top && ink.right - ink.left <= side * 2 / 3);
+                StringCchCatA(name, ARRAYSIZE(name), " has a box under the mouse, and another one pressed");
+                Check(name, middle[0] != over && middle[1] != over && middle[0] != middle[1]);
+            } else {
+                Check(name, FALSE);
+            }
+            for (state = 0; state < ARRAYSIZE(kStates); state++) CanvasClose(&drawn[state]);
+            /* The strongest pixel of the picture: what the eye sees of it. */
+            if (!HighContrastOn()) {
+                double most[2] = { 1, 1 };
+                int which, x, y;
+                for (which = 0; which < 2; which++) {
+                    Canvas canvas = { 0 };
+                    if (!CanvasOpen(&canvas, side + 4, side + 4, over)) continue;
+                    Theme_DrawRowButton(host, canvas.dc, &box, (ThemeIcon)icon, kStates[which], Theme_Color(THEME_TEXT), over);
+                    GdiFlush();
+                    for (y = 0; y < canvas.height; y++) for (x = 0; x < canvas.width; x++) most[which] = max(most[which], Contrast(PixelAt(&canvas, x, y), over));
+                    CanvasClose(&canvas);
+                }
+                StringCchPrintfA(name, ARRAYSIZE(name), "row button: on %s, an arrow that leads nowhere is faint", kRows[row].name);
+                Check(name, most[0] >= 2.5 && most[1] < most[0] * 0.7 && most[1] > 1.02);
+                if (!(most[0] >= 2.5 && most[1] < most[0] * 0.7 && most[1] > 1.02)) printf("        contrast %.2f at rest, %.2f disabled\n", most[0], most[1]);
+            }
+        }
+        StringCchPrintfA(name, ARRAYSIZE(name), "link: a text to click reads on %s", kRows[row].name);
+        Check(name, HighContrastOn() || Contrast(Theme_Color(THEME_LINK), over) >= 4);   /* Windows' own link blue in light mode */
+        if (!HighContrastOn() && Contrast(Theme_Color(THEME_LINK), over) < 4) printf("        contrast %.2f\n", Contrast(Theme_Color(THEME_LINK), over));
+    }
+    CheckColor("mix: nothing of the other color", RGB(10, 20, 30), Theme_Mix(RGB(10, 20, 30), RGB(200, 100, 0), 0));
+    CheckColor("mix: all of it", RGB(200, 100, 0), Theme_Mix(RGB(10, 20, 30), RGB(200, 100, 0), 255));
+}
+
+static LRESULT CALLBACK CountFrames(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR reference)
+{
+    (void)id;
+    if (message == WM_THEME_FRAME) {
+        (*(int *)reference)++;
+        return 0;
+    }
+    return DefSubclassProc(window, message, wp, lp);
+}
+
+static BOOL ThreeFrames(const void *context)
+{
+    return *(const int *)context >= 3;
+}
+
+/* A window's own animation has the screen's refreshes while it runs, next
+ * to the scrolling of the same window, and none after. */
+static void TestOwnFrames(void)
+{
+    HWND host = ThemedHost(), window = CreateWindowExW(0, WC_STATICW, L"", WS_CHILD, 0, 0, 10, 10, host, NULL, GetModuleHandleW(NULL), NULL);
+    BOOL animations = TRUE;
+    int frames = 0, seen;
+    if (!window) {
+        Check("frames: window created", FALSE);
+        return;
+    }
+    SetWindowSubclass(window, CountFrames, 1, (DWORD_PTR)&frames);
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+    if (Theme_Frames(window, TRUE)) {
+        Check("frames: an animation has the screen's refreshes", animations && PumpUntil(ThreeFrames, &frames, ANIMATION_TIMEOUT_MS));
+        Theme_Frames(window, FALSE);
+        PumpMessages();
+        seen = frames;
+        PumpUntil(NULL, NULL, 100);
+        Check("frames: none once it ended", frames == seen);
+    } else if (animations) {
+        Skip("frames: no clock for animations here");
+    } else {
+        Check("frames: none when Windows' animations are off", frames == 0);
+    }
+    DestroyWindow(window);
+}
+
 /* Theme_DrawFocusCue marks the keyboard's row after keyboard use only, with
  * a dotted outline inside the row; Theme_RowMuted, a row's secondary text,
  * reads on each row Theme_DrawRow draws. */
@@ -5188,6 +5326,7 @@ int wmain(void)
     TestViewPaging();
     TestViewKeepsPlace();
     TestTallViewWheel();
+    TestMenuFromView();
     TestTallControlGivenView();
     TestViewFollowsSelection();
     TestViewKeys();
@@ -5205,6 +5344,8 @@ int wmain(void)
     TestTipsUnderWheel();
     TestScrollTarget();
     TestTreeGlyph();
+    TestRowButtons();
+    TestOwnFrames();
     TestFocusCueAndMutedText();
     TestSeparatorColor();
     TestSideBarColors();

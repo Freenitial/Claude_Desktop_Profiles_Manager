@@ -135,9 +135,7 @@ static HRESULT WriteLink(const WCHAR *lnk, const WCHAR *exe, const WCHAR *args, 
     return hr;
 }
 
-/* The taskbar keeps a pin's icon while the shortcut's write time stays the
- * same at FAT resolution (2 s): a save within the same two seconds as the
- * last write before it, `before`, gets a later time. */
+/* The new last write time of a shortcut, later than `before`. */
 static void SetLaterWriteTime(const WCHAR *lnk, const FILETIME *before)
 {
     WIN32_FILE_ATTRIBUTE_DATA saved;

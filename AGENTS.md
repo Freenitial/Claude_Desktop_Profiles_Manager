@@ -46,7 +46,10 @@ Every file and what it holds: [BUILD.md](BUILD.md#project-structure), "Project s
 6. **Running detection is read-only**: `Chrome_MessageWindow` titles, change
    notifications on a profile's folder to see it start, and the command lines
    of Claude's processes to see it restart. Do not open Chromium's `lockfile`
-   (an exclusive open can make Claude think it is a second instance).
+   (an exclusive open can make Claude think it is a second instance). The one
+   exception is `ClaudeUpdate_KeepMainClosed`: a Main closed before an update
+   has its window and `lockfile` held, both together, until Windows' restart
+   of Claude has ended, and only that one is sent away.
 7. **Per-user only**: HKCU, `%LOCALAPPDATA%`, no admin rights, no services.
 8. **Never touch the user's running Claude instances** from tooling or tests;
    use throwaway profiles (`%APPDATA%\Claude-<test>`) and remove them after.
@@ -55,13 +58,11 @@ Every file and what it holds: [BUILD.md](BUILD.md#project-structure), "Project s
    `UserChoice`/`UserChoiceLatest`. **Set up links** only deletes another
    app's choice, so that Windows asks again. `HKCU\Software\Classes\claude` is Claude's
    own key (Claude rewrites it at every start); do not rely on it.
-10. **Pins are written by `taskbar-pin.c` only.** One entry per profile in
-    Windows' pin list, and one record per entry, both in the form Windows
-    writes them. A pinned .lnk is updated
-    in place, and renamed within the pins folder when its profile is
-    renamed, each followed by the notifications the taskbar acts on
-    (`TaskbarPin_Refresh`); never unpin and pin again to update it. All pin
-    code stays in `taskbar-pin.c`.
+10. **Pins are written by `taskbar-pin.c` only.** A pinned .lnk is updated in
+    place, then `TaskbarPin_Refresh`; never unpin and pin again to update it.
+    All pin code stays in `taskbar-pin.c`. Comments, documents and release
+    notes say what the Taskbar Module and `notify.c` do, never what was found
+    out about how Windows works inside.
 11. **The Taskbar Module stays separate.** `taskbar-pin.c` and `taskbar.c`
     are under their own commercial license (see `LICENSE`): they use only the
     shared helpers of `util.c`, `core.c`, `claude.c`, `claude-update.c`,
@@ -80,11 +81,9 @@ Every file and what it holds: [BUILD.md](BUILD.md#project-structure), "Project s
     or as `SettingsFrom` (`Settings_Copy`), and is made once it closes. A session reaches a profile through
     `claude://resume`, which makes the entry: never write a new entry.
 14. **Clicks on Claude's notifications go to the window that showed them.**
-    `notify.c` names this program's class as the activator of Claude's
-    identities (`HKCU\Software\Classes\AppUserModelId`), so that Windows does
-    not start Main; it lets that window come forward and opens a profile only
-    when none does. Another program's activator is left; uninstalling removes
-    ours. The manager's own notification (`announce.c`) is Windows' own kind,
+    `notify.c` takes the click, lets that window come forward and opens a
+    profile only when none does. What another program registered is left;
+    uninstalling removes ours. The manager's own notification (`announce.c`) is Windows' own kind,
     comes once for a version, and opens the manager.
 15. **A conversation is deleted whole or not at all**, by `SessionEdit_Delete`
     only, to the Recycle Bin, after one question that says how much and what
@@ -106,7 +105,8 @@ Every file and what it holds: [BUILD.md](BUILD.md#project-structure), "Project s
 - Every look comes from `theme.c`: colors (`Theme_Color`, the main, bright and
   pale blues of a list row, `THEME_SEPARATOR`), fonts (`Theme_CreateFonts`), rows (`Theme_DrawRow`),
   tree arrows (`Theme_DrawTreeGlyph`), buttons and drop-downs (`Theme_DrawButton`, `Theme_DrawDropDown`,
-  `Theme_DropDownWidth`, `Theme_SetStrong`), off-screen
+  `Theme_DropDownWidth`, `Theme_SetStrong`), small buttons on a row and symbols (`Theme_DrawRowButton`, `Theme_DrawIcon`),
+  a window's own animation (`Theme_Frames`), off-screen
   drawing (`Theme_BufferBegin`); every list, list box and tree scrolls by the
   pixel in a smooth view (`Theme_SmoothView`), as what the program draws does.
   Every dialog but the manager window itself opens through `Ui_Dialog`, which

@@ -1,13 +1,9 @@
 /*
  * Taskbar pins (part of the Taskbar Module: see LICENSE).
  *
- * A pin is a shortcut in the taskbar's pins folder, an entry of the taskbar's
- * pin list and the record that goes with that entry, written under the
- * taskbar's lock in the form the taskbar writes them. A pin's icon and name
- * follow the profile: its shortcut is saved in place and the taskbar is told,
- * so the pin keeps its place. A profile counts as pinned while the list has an
- * active entry whose shortcut opens it; entries Windows retired stay as its
- * history. At uninstall our pins leave the taskbar.
+ * A profile's pin follows its icon and name, and keeps its place: its shortcut
+ * is saved in place and the taskbar is told. At uninstall our pins leave the
+ * taskbar.
  */
 #include "app.h"
 #include <knownfolders.h>
@@ -15,18 +11,20 @@
 
 #define PIN_LIST_LOCK         L"TaskbarPinListMutex"
 #define PIN_LIST_LOCK_WAIT_MS 5000
-#define EDIT_ATTEMPTS         3      /* Explorer saved the list between our read and our write */
-#define SNAPSHOT_ATTEMPTS     3      /* a value grew between the query of its size and its read */
+#define TASKBAR_WAIT_MS       5000   /* for its answer */
+#define LOCK_ATTEMPTS         100    /* the list changed meanwhile */
+#define EDIT_ATTEMPTS         3      /* the list changed meanwhile */
+#define SNAPSHOT_ATTEMPTS     3      /* a value changed while it was read */
 #define WM_PINS_CHANGED       (WM_USER + 0x46)   /* the taskbar reloads its pins */
 #define PIN_LIST_VERSION      3      /* the only form of the list read and written here */
 #define BLOCK_FAMILY          0xBEEFu
 #define APPID_TAG             0xBEEF001Du
 #define RETIRED_TAG           0xBEEF002Cu
 #define BLOCK_HEADER_SIZE     8
-#define BLOCKS_MIN_ITEM_SIZE  12     /* the smallest item that can hold a block */
+#define BLOCKS_MIN_ITEM_SIZE  12
 #define FIRST_BLOCK_MIN_OFFSET 4
 #define APPID_TEXT_OFFSET     10
-#define APPID_BLOCK_EXTRA     12     /* an AppUserModelID's block beyond its text */
+#define APPID_BLOCK_EXTRA     12
 #define ENTRY_HEADER_SIZE     5
 #define LIST_END              0xFF
 #define LINK_HEADER_SIZE      0x4Cu
@@ -76,7 +74,6 @@ BOOL TaskbarPin_Dir(WCHAR *out, size_t cch)
            SUCCEEDED(StringCchPrintfW(out, cch, L"%s\\TaskBar", pinned));
 }
 
-/* AppsFolder may return either a parsing path or the bare package AppID. */
 static void NativeParsingPath(LinkInfo *info)
 {
     WCHAR parsing[ARRAYSIZE(info->parsing)];
@@ -159,8 +156,7 @@ static BOOL IsBlock(const BYTE *item, size_t pos, size_t cb)
     return size >= BLOCK_HEADER_SIZE && pos + size <= cb && (Get32(item + pos + 4) >> 16) == BLOCK_FAMILY;
 }
 
-/* One step along an item's blocks from `pos`: the bytes to go over (`*stray`
- * when they belong to the block before), 0 when the blocks cannot be followed. */
+/* The next block of an item from `pos`, 0 when there is none to follow. */
 static size_t BlockStep(const BYTE *item, size_t cb, size_t first, size_t pos, BOOL afterBlock, BOOL *stray)
 {
     *stray = FALSE;
@@ -172,7 +168,6 @@ static size_t BlockStep(const BYTE *item, size_t cb, size_t first, size_t pos, B
     return 0;
 }
 
-/* Where an item says its blocks start, 0 when they cannot start there. */
 static size_t StatedFirstBlock(const BYTE *item, size_t cb)
 {
     size_t first;
@@ -181,7 +176,6 @@ static size_t StatedFirstBlock(const BYTE *item, size_t cb)
     return first >= FIRST_BLOCK_MIN_OFFSET && first < cb ? first : 0;
 }
 
-/* Where the blocks of a well-formed item start, else 0. */
 static size_t FirstBlock(const BYTE *item, size_t cb)
 {
     size_t first = StatedFirstBlock(item, cb), pos;
@@ -190,8 +184,8 @@ static size_t FirstBlock(const BYTE *item, size_t cb)
     return pos == cb ? first : 0;
 }
 
-/* The last item of an ID list with `appId` added, in the form the taskbar
- * reads. Returns its size, 0 on failure. */
+/* The last item of an ID list with `appId` added. Returns its size, 0 on
+ * failure. */
 size_t TaskbarPin_InjectAppId(const BYTE *item, size_t cb, const WCHAR *appId, BYTE *out, size_t cap)
 {
     size_t textBytes, blockCb, first, newCb;
@@ -199,7 +193,7 @@ size_t TaskbarPin_InjectAppId(const BYTE *item, size_t cb, const WCHAR *appId, B
     textBytes = (wcslen(appId) + 1) * sizeof(WCHAR);
     blockCb = APPID_BLOCK_EXTRA + textBytes;
     first = FirstBlock(item, cb);
-    if (!first) first = cb;                     /* no block yet: this one is the first */
+    if (!first) first = cb;
     newCb = cb + blockCb;
     if (newCb > 0xFFFF || newCb > cap) return 0;
     memcpy(out, item, cb);
@@ -213,9 +207,7 @@ size_t TaskbarPin_InjectAppId(const BYTE *item, size_t cb, const WCHAR *appId, B
     return newCb;
 }
 
-/* An item whose blocks Windows saved damaged, repaired; blocks repeated byte
- * for byte are kept once. Returns the repaired size; 0 when the item is whole
- * or its form is not recognized. */
+/* The item repaired: its size then, 0 when there is nothing to repair. */
 size_t TaskbarPin_RepairItem(const BYTE *item, size_t cb, BYTE *out, size_t cap)
 {
     size_t start[MAX_BLOCKS], size[MAX_BLOCKS];
@@ -288,7 +280,7 @@ static HRESULT BuildEntry(const WCHAR *lnk, const WCHAR *aumid, BYTE **entry, DW
                 Put32(*entry + 1, (DWORD)pidlCb);
                 memcpy(*entry + ENTRY_HEADER_SIZE, pidl, prefix);
                 memcpy(*entry + ENTRY_HEADER_SIZE + prefix, patched, patchedCb);
-                *size = (DWORD)(ENTRY_HEADER_SIZE + pidlCb);   /* the ID list's terminator stays 0 */
+                *size = (DWORD)(ENTRY_HEADER_SIZE + pidlCb);
                 hr = S_OK;
             }
         }
@@ -337,8 +329,8 @@ BOOL TaskbarPin_ValidateList(const BYTE *list, size_t len)
     return pos + 1 == len && list[pos] == LIST_END;
 }
 
-/* What the entry's blocks say: whether Windows retired it, and its
- * AppUserModelID (a retired entry keeps it). FALSE when they cannot be read. */
+/* Whether the entry is an active one, and its AppUserModelID. FALSE when it
+ * cannot be read. */
 static BOOL ParseEntryState(const BYTE *entry, size_t size, BOOL *removed, WCHAR *appId, size_t cch)
 {
     size_t cb = 0, first, pos, step, chars;
@@ -348,7 +340,7 @@ static BOOL ParseEntryState(const BYTE *entry, size_t size, BOOL *removed, WCHAR
     appId[0] = 0;
     if (!item) return FALSE;
     first = StatedFirstBlock(item, cb);
-    if (!first || first + BLOCK_HEADER_SIZE > cb || (Get32(item + first + 4) >> 16) != BLOCK_FAMILY) return TRUE;   /* no blocks */
+    if (!first || first + BLOCK_HEADER_SIZE > cb || (Get32(item + first + 4) >> 16) != BLOCK_FAMILY) return TRUE;
     for (pos = first; pos < cb; pos += step) {
         if ((step = BlockStep(item, cb, first, pos, pos > first, &stray)) == 0) return FALSE;
         if (stray) continue;
@@ -364,8 +356,7 @@ static BOOL ParseEntryState(const BYTE *entry, size_t size, BOOL *removed, WCHAR
     return TRUE;
 }
 
-/* Like ParseEntryState, an entry whose blocks cannot be read counting as
- * active, without an AppUserModelID. */
+/* The same, an entry that cannot be read counting as active. */
 static void ReadEntryState(const BYTE *entry, size_t size, BOOL *removed, WCHAR *appId, size_t cch)
 {
     if (!ParseEntryState(entry, size, removed, appId, cch)) {
@@ -409,8 +400,7 @@ static BOOL EntryPath(const BYTE *entry, size_t size, WCHAR *path)
     return ok;
 }
 
-/* An active entry holds `appId`; with `live`, its shortcut also still exists
- * (an entry without a file, such as an Apps folder item, counts). */
+/* An active entry has `appId`; with `live`, its shortcut exists too. */
 BOOL TaskbarPin_ListHasAppId(const BYTE *list, size_t len, const WCHAR *appId, BOOL live)
 {
     size_t pos = 0, n;
@@ -459,7 +449,7 @@ BOOL TaskbarPin_ListHasProfile(const BYTE *list, size_t len, const Profile *prof
     return FALSE;
 }
 
-/* The entries of a list, the ones Windows retired (`*retired`, or NULL) included. */
+/* The entries of a list. */
 static size_t CountEntries(const BYTE *list, size_t len, size_t *retired)
 {
     WCHAR appId[PIN_APPID_CCH];
@@ -485,7 +475,7 @@ static BYTE *RepairEntry(const BYTE *entry, size_t size, size_t *newSize)
     BYTE *repaired, *out = NULL;
     if (!item) return NULL;
     last = (size_t)(item - entry);
-    repaired = (BYTE *)AllocateZeroed(lastCb);   /* a repair only removes bytes */
+    repaired = (BYTE *)AllocateZeroed(lastCb);
     if (!repaired) return NULL;
     repairedCb = TaskbarPin_RepairItem(item, lastCb, repaired, lastCb);
     if (repairedCb) {
@@ -504,9 +494,7 @@ static BYTE *RepairEntry(const BYTE *entry, size_t size, size_t *newSize)
 
 /* ---------------------------------------------------------------- values */
 
-/* A value as it is now (free `data`). Explorer may change it between the
- * query of its size and its read: a larger value is read again, a deleted one
- * counts as missing. */
+/* A value as it is now (free `data`); a deleted one counts as missing. */
 static LSTATUS SnapshotValue(const TaskbarPin_ValueIO *io, const WCHAR *name, TaskbarPin_Value *value)
 {
     LSTATUS rc = ERROR_MORE_DATA;
@@ -563,8 +551,7 @@ static BOOL IsPredefinedKey(HKEY key)
     return (ULONG_PTR)key >= (ULONG_PTR)HKEY_CLASSES_ROOT && (ULONG_PTR)key <= (ULONG_PTR)HKEY_PERFORMANCE_NLSTEXT;
 }
 
-/* The pin list's values in an opened key, never in a whole hive: FALSE (and
- * no access) for one. */
+/* The pin list's values in an opened key. */
 BOOL TaskbarPin_RegistryValues(HKEY key, TaskbarPin_ValueIO *io)
 {
     ZeroMemory(io, sizeof *io);
@@ -620,8 +607,7 @@ static BOOL ReadPinList(BYTE **list, DWORD *len)
     return found;
 }
 
-/* An entry of the taskbar's list names this AppUserModelID and its shortcut
- * still exists: the taskbar groups the windows carrying it with that pin. */
+/* The taskbar has a pin with this AppUserModelID. */
 BOOL TaskbarPin_HasAppId(const WCHAR *aumid)
 {
     BYTE *list;
@@ -631,7 +617,6 @@ BOOL TaskbarPin_HasAppId(const WCHAR *aumid)
     return hit;
 }
 
-/* Only active entries count; a shortcut left in the folder is not a pin. */
 BOOL TaskbarPin_IsPinned(const Profile *profile)
 {
     BYTE *list;
@@ -643,8 +628,7 @@ BOOL TaskbarPin_IsPinned(const Profile *profile)
 
 /* --------------------------------------------------------------- records */
 
-/* The record the taskbar writes for an entry: a link to the pinned item
- * itself (its shortcut, or its Apps folder item), built from the entry alone. */
+/* The record of an entry. */
 HRESULT TaskbarPin_BuildRecord(const BYTE *entry, size_t size, BYTE **data, size_t *len)
 {
     PIDLIST_ABSOLUTE pidl = EntryPidl(entry, size);
@@ -693,7 +677,7 @@ HRESULT TaskbarPin_BuildRecord(const BYTE *entry, size_t size, BYTE **data, size
     return hr;
 }
 
-/* A record in the taskbar's own form, made for this entry's ID list. */
+/* A record that fits the entry. */
 static BOOL RecordFitsEntry(const BYTE *record, size_t recordSize, const BYTE *entry, size_t entrySize)
 {
     const DWORD form = (DWORD)(SLDF_HAS_ID_LIST | SLDF_ALLOW_LINK_TO_LINK);
@@ -732,14 +716,9 @@ static BOOL BuildSlotRecord(const BYTE *list, RecordSlot *slot, HRESULT *hr)
     return TRUE;
 }
 
-/* The records for `newList`: one per entry, in the same order. Each entry
- * keeps the record of the `oldList` entry it comes from (`dropped` flags the
- * old entries removed); records that do not cover every old entry count as
- * empty, as the taskbar reads them. The entry at `fresh` gets a new record,
- * and so does an active entry of ours whose record is empty or not made for
- * it; whenever the records are written, every active entry with an empty
- * record gets one. S_FALSE: the list is not `edited` and no pin of ours needs
- * a record. */
+/* The records of `newList`, those of `oldList` kept where they fit
+ * (`dropped`: the old entries removed; `fresh`: the entry added or
+ * replaced). S_FALSE: nothing to write. */
 HRESULT TaskbarPin_PrepareRecords(const BYTE *oldList, size_t oldLen, const BYTE *newList, size_t newLen,
                                   const BOOL *dropped, size_t fresh, BOOL edited,
                                   const BYTE *records, size_t recordsLen, BYTE **out, size_t *outLen)
@@ -874,9 +853,7 @@ static BOOL PutBack(const TaskbarPin_ValueIO *io, int index, const TaskbarPin_Va
     return rc == ERROR_SUCCESS || ValueMatches(io, index, old);
 }
 
-/* The list and its records as they were, the last one written first
- * (`order`), so that no entry is without a record meanwhile. A value that
- * stays keeps the other one, which fits it. */
+/* The values as they were, the last one written first (`order`). */
 static void PutBackPair(const TaskbarPin_ValueIO *io, const int order[2], const TaskbarPin_Value *old, const TaskbarPin_Value *prepared,
                         const BOOL *attempted, TaskbarPin_CommitResult *result)
 {
@@ -892,15 +869,9 @@ static void PutBackPair(const TaskbarPin_ValueIO *io, const int order[2], const 
     result->listCommitted = !back[VALUE_PIN_LIST];
 }
 
-/* The caller holds the taskbar's lock; `base` is the list and its records as
- * the new values were prepared from: when either changed since, nothing is
- * written (E_CHANGED_STATE), nor over a list of another form.
- * Windows, changing a list that has fewer records than entries, empties them
- * all and drops the pins at its next check: no entry may be without its record
- * at any time, so the records go first, or last when entries leave the list.
- * The change counter goes at the end, as the taskbar writes it. When a value
- * cannot be written, or Windows does not read all the pins of the new list,
- * what was written is put back. */
+/* The caller holds the lock. Nothing is written when the list is no longer
+ * `base` (E_CHANGED_STATE). When a value cannot be written, or the result is
+ * not what was asked for, what was written is put back. */
 HRESULT TaskbarPin_CommitPrepared(const TaskbarPin_ValueIO *io, const TaskbarPin_Value *base, const TaskbarPin_NewValues *values,
                                   TaskbarPin_CommitResult *result)
 {
@@ -962,17 +933,15 @@ done:
 
 /* ---------------------------------------------------------------- edits */
 
-/* Changes the pin list the way the taskbar does. An edit gets the list and
- * returns the new one (allocated with AllocateZeroed) or NULL to leave it as
- * it is, `hr` saying why; it flags in `dropped` (one per entry) the entries it
- * removed, and in `fresh` the entry it added or replaced. */
+/* An edit gets the pin list and returns the new one (allocated with
+ * AllocateZeroed) or NULL to leave it as it is, `hr` saying why; it flags in
+ * `dropped` (one per entry) the entries it removed, and in `fresh` the entry
+ * it added or replaced. */
 typedef BYTE *(*PinListEdit)(const BYTE *list, size_t len, size_t *newLen, BOOL *dropped, size_t *fresh,
                              void *context, HRESULT *hr);
 
-/* How many pins Windows must read once `values` are written; -1 when that says
- * nothing, as Windows does not count the pins of the list it has now like
- * here. FALSE when it reads more of them than there are entries: that list has
- * another form. */
+/* How many pins there must be once `values` are written, -1 when unknown.
+ * FALSE when the list is in another form. */
 static BOOL ExpectedPins(const TaskbarPin_ValueIO *io, const BYTE *list, size_t len, TaskbarPin_NewValues *values)
 {
     const int read = io->countPins ? io->countPins(io->context) : -1;
@@ -1076,7 +1045,6 @@ static HRESULT EditPinList(const TaskbarPin_ValueIO *io, PinListEdit edit, void 
     return hr;
 }
 
-/* Windows' own reader of the current user's pin list. */
 static const CLSID kPinnedListClass = { 0x90AA3A4E, 0x1CBA, 0x4233, { 0xB8, 0xBB, 0x53, 0x57, 0x73, 0xD4, 0x84, 0x49 } };
 static const IID kPinnedListInterface = { 0x0DD79AE2, 0xD156, 0x45D4, { 0x9E, 0xEB, 0x3B, 0x54, 0x97, 0x69, 0xE9, 0x40 } };
 typedef struct PinnedList { const struct PinnedListVtbl *lpVtbl; } PinnedList;
@@ -1087,8 +1055,7 @@ typedef struct PinnedListVtbl {
     HRESULT (STDMETHODCALLTYPE *EnumObjects)(PinnedList *This, IEnumFullIDList **pins);
 } PinnedListVtbl;
 
-/* How many pins Windows reads in the user's list, without the ones it
- * retired; -1 when it does not tell. Reads only. */
+/* How many pins Windows counts, -1 when it does not tell. Reads only. */
 static int CountPinsWindowsReads(void *context)
 {
     PinnedList *list = NULL;
@@ -1108,8 +1075,8 @@ static int CountPinsWindowsReads(void *context)
     return count;
 }
 
-/* The user's list as Windows reads it and as it is read here: FALSE when one
- * of the two cannot be read. */
+/* The list and how Windows counts it: FALSE when one of the two cannot be
+ * had. */
 BOOL TaskbarPin_CountPins(int *read, int *entries, int *retired)
 {
     BYTE *list;
@@ -1123,46 +1090,68 @@ BOOL TaskbarPin_CountPins(int *read, int *entries, int *retired)
     return *read >= 0;
 }
 
-/* The user's pin list edited under the taskbar's lock. Explorer holds it only
- * while it changes the list itself, so the wait is short. */
+/* The part of the taskbar that holds its pins. */
+static HWND PinsBand(void)
+{
+    const HWND taskbar = Util_Taskbar();
+    const HWND bands = taskbar ? FindWindowExW(taskbar, NULL, TASKBAR_BANDS_CLASS, NULL) : NULL;
+    return bands ? FindWindowExW(bands, NULL, L"MSTaskSwWClass", NULL) : NULL;
+}
+
+static DWORD ListChanges(void)
+{
+    DWORD changes;
+    return Util_RegGetDword(HKEY_CURRENT_USER, REG_TASKBAND, kPinValues[VALUE_CHANGE_COUNT], &changes) ? changes : 0;
+}
+
+/* The taskbar's lock, once its list is settled. */
+static HRESULT LockPinList(HANDLE lock)
+{
+    const HWND band = PinsBand();
+    int attempt;
+    for (attempt = 0; attempt < LOCK_ATTEMPTS; attempt++) {
+        const DWORD changes = ListChanges();
+        DWORD_PTR answer;
+        DWORD wait;
+        if (band) SendMessageTimeoutW(band, WM_PINS_CHANGED, 0, 0, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, TASKBAR_WAIT_MS, &answer);
+        wait = WaitForSingleObject(lock, PIN_LIST_LOCK_WAIT_MS);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) return HRESULT_FROM_WIN32(wait == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT);
+        if (ListChanges() == changes) return S_OK;
+        ReleaseMutex(lock);
+    }
+    return E_CHANGED_STATE;
+}
+
+/* The user's pin list edited under the lock. */
 static HRESULT EditTaskbarPinList(PinListEdit edit, void *context, TaskbarPin_CommitResult *result)
 {
     TaskbarPin_ValueIO io;
     HANDLE lock;
     HKEY key = NULL;
-    DWORD wait;
     LSTATUS rc;
     HRESULT hr;
 
     if (result) ZeroMemory(result, sizeof *result);
     lock = CreateMutexExW(NULL, PIN_LIST_LOCK, 0, SYNCHRONIZE | MUTEX_MODIFY_STATE);
     if (!lock) return HRESULT_FROM_WIN32(GetLastError());
-    wait = WaitForSingleObject(lock, PIN_LIST_LOCK_WAIT_MS);
-    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
-        hr = HRESULT_FROM_WIN32(wait == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT);
-        CloseHandle(lock);
-        return hr;
-    }
     rc = RegOpenKeyExW(HKEY_CURRENT_USER, REG_TASKBAND, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
     if (rc != ERROR_SUCCESS) {
         hr = HRESULT_FROM_WIN32(rc);
     } else if (!TaskbarPin_RegistryValues(key, &io)) {
         hr = E_INVALIDARG;
-    } else {
+    } else if (SUCCEEDED(hr = LockPinList(lock))) {
         io.countPins = CountPinsWindowsReads;
         hr = EditPinList(&io, edit, context, result);
+        ReleaseMutex(lock);
     }
     if (key) RegCloseKey(key);
-    ReleaseMutex(lock);
     CloseHandle(lock);
     return hr;
 }
 
 /* `entry`, the pin of shortcut `lnk` with AppID `aumid`, merged into `list`:
- * it takes the place of the active entry with that AppID or that shortcut,
- * else of a retired entry with that AppID, else goes last. Other active
- * entries with that AppID or shortcut are dropped: Windows would unpin them,
- * deleting the shortcut they share. */
+ * in the place of the one it replaces, else last. Others like it are
+ * dropped. */
 HRESULT TaskbarPin_MergeEntry(const BYTE *list, size_t len, const BYTE *entry, size_t entrySize,
                               const WCHAR *lnk, const WCHAR *aumid, BOOL *dropped,
                               BYTE *out, size_t cap, size_t *outLen, TaskbarPin_Merge *merge)
@@ -1241,8 +1230,6 @@ static BYTE *AddPinEdit(const BYTE *list, size_t len, size_t *newLen, BOOL *drop
     *fresh = merge.rank;
     addition->replacedPin = merge.replacedPin;
     addition->obsoleteShortcutCount = 0;
-    /* The profile's other entries left the list: their shortcuts in the pins
-     * folder would only linger. */
     for (pos = 0, index = 0; (n = EntrySize(list, len, pos)) != 0; pos += n, index++)
         if (dropped[index] && addition->obsoleteShortcutCount < ARRAYSIZE(addition->obsoleteShortcuts) &&
             addition->pinsDir && EntryPath(list + pos, n, path) && !Core_PathEquals(path, addition->shortcut) &&
@@ -1252,7 +1239,7 @@ static BYTE *AddPinEdit(const BYTE *list, size_t len, size_t *newLen, BOOL *drop
     return merged;
 }
 
-/* Our entries (their ID list names an AppUserModelID of ours) repaired. */
+/* Our entries repaired. */
 static BYTE *RepairPinsEdit(const BYTE *list, size_t len, size_t *newLen, BOOL *dropped, size_t *fresh, void *context, HRESULT *hr)
 {
     BYTE *out, *repaired;
@@ -1270,7 +1257,7 @@ static BYTE *RepairPinsEdit(const BYTE *list, size_t len, size_t *newLen, BOOL *
     while ((n = EntrySize(list, len, pos)) != 0) {
         repaired = ParseEntryState(list + pos, n, &removed, appId, ARRAYSIZE(appId)) && !removed && IsOurAppId(appId) ?
                    RepairEntry(list + pos, n, &repairedSize) : NULL;
-        if (repaired && repairedSize <= n) {         /* a repair only ever removes bytes */
+        if (repaired && repairedSize <= n) {
             memcpy(out + outPos, repaired, repairedSize);
             outPos += repairedSize;
             changed = TRUE;
@@ -1291,10 +1278,7 @@ static BYTE *RepairPinsEdit(const BYTE *list, size_t len, size_t *newLen, BOOL *
     return out;
 }
 
-/* Our active entries removed: their ID list names an AppUserModelID of ours
- * (pins made from a profile's taskbar button carry it too), or their file is
- * one of our pins' shortcuts (`context`, a PathList). Retired entries stay,
- * as Windows keeps them. */
+/* Our active entries removed (`context`: a PathList of our pins' shortcuts). */
 static BYTE *RemovePinsEdit(const BYTE *list, size_t len, size_t *newLen, BOOL *dropped, size_t *fresh, void *context, HRESULT *hr)
 {
     const PathList *ours = (const PathList *)context;
@@ -1354,13 +1338,11 @@ HRESULT TaskbarPin_RemoveFromList(const TaskbarPin_ValueIO *io, WCHAR (*shortcut
 
 static void TellTaskbar(void)
 {
-    HWND tray = FindWindowW(TASKBAR_WINDOW_CLASS, NULL);
-    HWND rebar = tray ? FindWindowExW(tray, NULL, L"ReBarWindow32", NULL) : NULL;
-    HWND band = rebar ? FindWindowExW(rebar, NULL, L"MSTaskSwWClass", NULL) : NULL;
+    const HWND band = PinsBand();
     if (band) PostMessageW(band, WM_PINS_CHANGED, 0, 0);
 }
 
-/* The taskbar takes a pinned .lnk's new content: a fresh ID list, then its icon. */
+/* The taskbar takes a pinned .lnk's new content. */
 static void TellPinChanged(const WCHAR *lnk)
 {
     SHChangeNotify(SHCNE_RENAMEITEM, SHCNF_PATHW | SHCNF_FLUSH, lnk, lnk);
@@ -1474,7 +1456,6 @@ static BOOL RefreshPinShortcuts(const Profile *before, const Profile *after, con
  * description and name. */
 void TaskbarPin_Refresh(const Profile *before, const Profile *after, const WCHAR *icon)
 {
-    /* Explorer saves a changed pin's entry again: its record must follow it. */
     if (RefreshPinShortcuts(before, after, icon)) TaskbarPin_RepairOurs();
 }
 

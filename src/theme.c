@@ -75,7 +75,6 @@
 #define WM_THEME_CHOICE        (WM_APP + 0x52)
 #define WM_THEME_DIALOG_LAYOUT (WM_APP + 0x53)
 #define WM_THEME_MESSAGE_DPI   (WM_APP + 0x54)
-#define WM_THEME_FRAME         (WM_APP + 0x55)
 #define VIEW_MEASURE           (WM_APP + 0x3E0)
 
 typedef struct DialogControlBase {
@@ -141,7 +140,8 @@ static const Palette kDark = {
       RGB(0x22, 0x3E, 0x55),    /* main blue */
       RGB(0x00, 0x78, 0xD4),    /* bright blue */
       RGB(0x27, 0x35, 0x41),    /* pale blue */
-      RGB(0x2B, 0x2B, 0x2B) },  /* separator: the field's gray */
+      RGB(0x2B, 0x2B, 0x2B),    /* separator: the field's gray */
+      RGB(0x60, 0xCD, 0xFF) },  /* link: Windows 11's on a dark background (the system's is for light ones) */
     RGB(0x33, 0x33, 0x33), RGB(0x40, 0x40, 0x40), RGB(0x19, 0x19, 0x19), RGB(0x63, 0x63, 0x63)
 };
 
@@ -282,6 +282,7 @@ static void UpdatePalette(void)
         g_palette.color[THEME_PALE_BLUE] = g_highContrast ? GetSysColor(COLOR_WINDOW) : LIGHT_PALE_BLUE;
         /* A contrast theme's face and field can be the same color: its text color stays visible on the face. */
         g_palette.color[THEME_SEPARATOR] = GetSysColor(g_highContrast ? COLOR_BTNTEXT : COLOR_WINDOW);
+        g_palette.color[THEME_LINK] = GetSysColor(COLOR_HOTLIGHT);
         g_palette.divider = LIGHT_DIVIDER;
         if (!g_highContrast) ReadRowColors(&g_palette);
     }
@@ -788,6 +789,31 @@ static void ButtonFace(HWND owner, HDC dc, const RECT *rc, UINT state)
     }
 }
 
+/* A small picture of Windows' symbol font, in `color`, in the middle of
+ * `rc`. */
+void Theme_DrawIcon(HWND owner, HDC dc, const RECT *rc, ThemeIcon icon, COLORREF color)
+{
+    static const struct { WCHAR symbol[2]; int dips; } kIcons[THEME_ICONS] = {
+        { L"\xE721", 12 },   /* search */
+        { L"\xE971", 10 },   /* up; of the font's arrows, the ones with a line that stays sharp this small */
+        { L"\xE972", 10 },   /* down */
+    };
+    static struct { HFONT font; int height; } drawn[THEME_ICONS];   /* at the scale last drawn at */
+    const int height = ScaleForWindow(owner, kIcons[icon].dips);
+    RECT box = *rc;
+    HGDIOBJ old;
+    if (drawn[icon].height != height) {
+        if (drawn[icon].font) DeleteObject(drawn[icon].font);
+        drawn[icon].font = CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe MDL2 Assets");
+        drawn[icon].height = height;
+    }
+    old = SelectObject(dc, drawn[icon].font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    DrawTextW(dc, kIcons[icon].symbol, 1, &box, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_NOCLIP);
+    SelectObject(dc, old);
+}
+
 static void DrawLabel(HDC dc, const WCHAR *text, HFONT font, RECT *rc, UINT format)
 {
     HGDIOBJ old = SelectObject(dc, font);
@@ -917,6 +943,30 @@ static COLORREF Mix(COLORREF from, COLORREF to, int part)
     return RGB((GetRValue(from) * (255 - part) + GetRValue(to) * part + 127) / 255,
                (GetGValue(from) * (255 - part) + GetGValue(to) * part + 127) / 255,
                (GetBValue(from) * (255 - part) + GetBValue(to) * part + 127) / 255);
+}
+
+COLORREF Theme_Mix(COLORREF from, COLORREF to, int part)
+{
+    return Mix(from, to, part);
+}
+
+/* A small button on a row, whose color is `over` and whose text is in
+ * `text`: its icon alone, and a box around it only under the mouse or
+ * pressed (`state` THEME_BUTTON_*). */
+void Theme_DrawRowButton(HWND owner, HDC dc, const RECT *rc, ThemeIcon icon, UINT state, COLORREF text, COLORREF over)
+{
+    const COLORREF bright = g_palette.color[THEME_BRIGHT_BLUE];
+    const BOOL pressed = (state & THEME_BUTTON_PRESSED) != 0;
+    COLORREF color = g_dark && !g_highContrast ? Mix(over, text, 190) : text;
+    if (state & THEME_BUTTON_DISABLED) {
+        color = Mix(over, color, 70);
+    } else if (pressed || (state & THEME_BUTTON_HOT)) {
+        RoundedBox(dc, rc, CornerRadius(owner), pressed || g_highContrast ? bright : Mix(over, bright, 56), bright, LineWidth(owner));
+        color = g_highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : pressed ? RGB(0xFF, 0xFF, 0xFF) : g_palette.color[THEME_TEXT];
+    }
+    Theme_DrawIcon(owner, dc, rc, icon, color);
+    /* A line this thin is drawn paler dark on light than light on dark: twice, it has its color. */
+    if (!g_dark && !(state & THEME_BUTTON_DISABLED)) Theme_DrawIcon(owner, dc, rc, icon, color);
 }
 
 /* Light mode: how this Windows draws its own push button, so that the one
@@ -2149,8 +2199,8 @@ typedef struct SmoothScroll {
     LONGLONG last;      /* when the last frame ran (performance counter) */
 } SmoothScroll;
 
-static BOOL FramesStart(HWND window);
-static void FramesStop(HWND window);
+static BOOL FramesStart(HWND window, BOOL own);
+static void FramesStop(HWND window, BOOL own);
 
 /* The height of one scroll position of the control. */
 static int ScrollUnit(HWND window)
@@ -2165,7 +2215,7 @@ static int ScrollUnit(HWND window)
 
 static void ScrollStop(HWND window, SmoothScroll *scroll)
 {
-    if (scroll->running && scroll->clocked) FramesStop(window);
+    if (scroll->running && scroll->clocked) FramesStop(window, FALSE);
     else if (scroll->running) KillTimer(window, SCROLL_TIMER);
     scroll->running = scroll->clocked = FALSE;
     scroll->pending = scroll->owed = 0;
@@ -2342,7 +2392,7 @@ static LRESULT CALLBACK ScrollSubclass(HWND window, UINT msg, WPARAM wp, LPARAM 
         scroll->pending -= MulDiv(GET_WHEEL_DELTA_WPARAM(wp), notch, WHEEL_DELTA);
         scroll->direction = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -1 : 1;
         if (!scroll->running) {
-            scroll->clocked = FramesStart(window);
+            scroll->clocked = FramesStart(window, FALSE);
             scroll->running = scroll->clocked || SetTimer(window, SCROLL_TIMER, SCROLL_FRAME_MS, NULL) != 0;
             scroll->last = 0;   /* the first frame of a scroll: at once */
         }
@@ -2390,7 +2440,10 @@ static struct {
     HANDLE thread, wanted;             /* the clock, and its event, set while an animation runs */
     volatile LONG posted;              /* a frame waits to be handled */
     BOOL failed;                       /* no clock: animations use their timer */
-    HWND animated[FRAMES_ANIMATED];    /* window thread only */
+    struct {
+        HWND window;
+        BOOL own;                      /* an animation of the window's own (Theme_Frames), else its scrolling */
+    } animated[FRAMES_ANIMATED];       /* window thread only */
     int count;
 } g_frames;
 
@@ -2414,13 +2467,14 @@ static DWORD WINAPI FrameClock(void *unused)
 static LRESULT CALLBACK FramesProc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_THEME_FRAME) {
-        HWND animated[FRAMES_ANIMATED];
+        struct { HWND window; BOOL own; } animated[FRAMES_ANIMATED];
         int count = g_frames.count, i;
         /* A frame can end its animation (FramesStop): the ones that ran are kept here. */
         CopyMemory(animated, g_frames.animated, (size_t)count * sizeof *animated);
         for (i = 0; i < count; i++) {
-            SmoothScroll *scroll = SmoothScrollOf(animated[i]);
-            if (scroll && scroll->running && scroll->clocked) ScrollFrame(animated[i], scroll);
+            SmoothScroll *scroll = animated[i].own ? NULL : SmoothScrollOf(animated[i].window);
+            if (animated[i].own) SendMessageW(animated[i].window, WM_THEME_FRAME, 0, 0);
+            else if (scroll && scroll->running && scroll->clocked) ScrollFrame(animated[i].window, scroll);
         }
         InterlockedExchange(&g_frames.posted, 0);   /* handled: the next may come */
         return 0;
@@ -2453,27 +2507,41 @@ static BOOL FramesReady(void)
 }
 
 /* `window`'s animation takes the clock's frames; FALSE when it cannot. */
-static BOOL FramesStart(HWND window)
+static BOOL FramesStart(HWND window, BOOL own)
 {
     int i;
     if (!FramesReady()) return FALSE;
     for (i = 0; i < g_frames.count; i++)
-        if (g_frames.animated[i] == window) return TRUE;
+        if (g_frames.animated[i].window == window && g_frames.animated[i].own == own) return TRUE;
     if (g_frames.count == FRAMES_ANIMATED) return FALSE;
-    g_frames.animated[g_frames.count++] = window;
+    g_frames.animated[g_frames.count].window = window;
+    g_frames.animated[g_frames.count++].own = own;
     SetEvent(g_frames.wanted);
     return TRUE;
 }
 
-static void FramesStop(HWND window)
+static void FramesStop(HWND window, BOOL own)
 {
     int i;
     for (i = 0; i < g_frames.count; i++) {
-        if (g_frames.animated[i] != window) continue;
+        if (g_frames.animated[i].window != window || g_frames.animated[i].own != own) continue;
         g_frames.animated[i] = g_frames.animated[--g_frames.count];
         break;
     }
     if (!g_frames.count && g_frames.wanted) ResetEvent(g_frames.wanted);   /* the clock sleeps */
+}
+
+/* A short animation a window draws itself: WM_THEME_FRAME is sent to it at
+ * each refresh of the screen, until `run` is FALSE. FALSE when Windows'
+ * animations are off or there is no clock: it then draws its end at once. */
+BOOL Theme_Frames(HWND window, BOOL run)
+{
+    BOOL animations = TRUE;
+    if (!run) {
+        FramesStop(window, TRUE);
+        return FALSE;
+    }
+    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && animations && FramesStart(window, TRUE);
 }
 
 /* The wheel of `target` scrolls smoothly, `rowPx` per wheel line. */
@@ -3951,7 +4019,9 @@ static LRESULT CALLBACK ViewProc(HWND view, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_ERASEBKGND:
         return 1;   /* the control covers it */
-    case WM_NOTIFY:
+    case WM_CONTEXTMENU:
+        if ((HWND)wp == view) break;   /* its own scroll bar's menu */
+    case WM_NOTIFY:                    /* fall through */
     case WM_COMMAND:
     case WM_DRAWITEM:
     case WM_MEASUREITEM:
@@ -4061,16 +4131,13 @@ HWND Theme_SmoothView(HWND control)
 
 /* --------------------------------------------------------------- dialogs */
 
-/* Windows 11's link blue on a dark background (the system's is for light ones). */
-#define DARK_LINK RGB(0x60, 0xCD, 0xFF)
-
 /* A link control's text (LWS_USECUSTOMTEXT) in the colors the dialog gives
  * its statics, its links in the link blue. */
 static void LinkColors(HWND dialog, const NMCUSTOMTEXT *customText)
 {
     SetTextColor(customText->hDC, g_palette.color[THEME_TEXT]);   /* a parent that gives none */
     SendMessageW(dialog, WM_CTLCOLORSTATIC, (WPARAM)customText->hDC, (LPARAM)customText->hdr.hwndFrom);
-    if (customText->fLink) SetTextColor(customText->hDC, g_dark ? DARK_LINK : GetSysColor(COLOR_HOTLIGHT));
+    if (customText->fLink) SetTextColor(customText->hDC, g_palette.color[THEME_LINK]);
 }
 
 /* What the theme keeps on a dialog goes with it. */

@@ -243,7 +243,8 @@ typedef struct InstanceWalk {
  * window of `walk` (zeroed: the first), with its title.
  * Every Chromium program has some, and FindWindowEx finds nothing after a
  * window that has closed meanwhile: the walk then goes on from the last one
- * still there, or a profile that runs would seem closed. */
+ * still there, or a profile that runs would seem closed. The window this
+ * program keeps in Main's place (ClaudeUpdate_KeepMainClosed) is no Claude. */
 static HWND NextInstanceWindow(InstanceWalk *walk, WCHAR *title, int cch)
 {
     while (walk->steps++ < INSTANCE_STEPS) {
@@ -253,7 +254,7 @@ static HWND NextInstanceWindow(InstanceWalk *walk, WCHAR *title, int cch)
             if (walk->count == INSTANCE_WINDOWS)
                 memmove(walk->seen, walk->seen + 1, --walk->count * sizeof walk->seen[0]);
             walk->seen[walk->count++] = window;
-            if (GetWindowTextW(window, title, cch) > 0) return window;
+            if (GetWindowTextW(window, title, cch) > 0 && !GetPropW(window, CLAUDE_PLACE_KEPT)) return window;
         } else if (after && !IsWindow(after)) {
             walk->count--;
         } else {
@@ -331,7 +332,8 @@ static UNICODE_STRING *CommandLineOf(HANDLE process)
     return line;
 }
 
-static BOOL ProcessOpensProfile(DWORD pid, const Profile *profile)
+/* `*arguments`: something follows the program in its command line. */
+static BOOL ProcessOpensProfile(DWORD pid, const Profile *profile, BOOL *arguments)
 {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     UNICODE_STRING *line = NULL;
@@ -342,9 +344,48 @@ static BOOL ProcessOpensProfile(DWORD pid, const Profile *profile)
     /* Claude Code's exe has the same name, in another folder. */
     opens = QueryFullProcessImageNameW(process, 0, exe, &cch) && Core_EndsWithI(exe, L"\\app\\Claude.exe") &&
             (line = CommandLineOf(process)) != NULL && Core_CommandOpensProfile(line->Buffer, profile);
+    *arguments = line != NULL && Core_CommandHasArguments(line->Buffer);
     if (line) HeapFree(GetProcessHeap(), 0, line);
     CloseHandle(process);
     return opens;
+}
+
+#define RESTARTER        L"sihost.exe"  /* starts the programs Windows restarts; a click starts them from Explorer */
+#define PROCESS_LIST_MAX 32             /* Main's own processes at a start: one or two */
+
+/* Main's Claude is being started, and only by Windows, which restarts Claude
+ * once it has updated it: no argument, and no Claude that anything else
+ * started. Its process then, whose end can be waited for, to be closed; NULL
+ * otherwise. Where a Claude hands over to another one, the last one's. */
+HANDLE Claude_StartedByWindows(const Profile *stock)
+{
+    PROCESSENTRY32W entry;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    DWORD restarters[8], pids[PROCESS_LIST_MAX], parents[PROCESS_LIST_MAX], last = 0;
+    BOOL arguments[PROCESS_LIST_MAX], more;
+    int restarterCount = 0, count = 0, i, j;
+    if (snapshot == INVALID_HANDLE_VALUE) return NULL;
+    entry.dwSize = sizeof entry;
+    for (more = Process32FirstW(snapshot, &entry); more && count < PROCESS_LIST_MAX; more = Process32NextW(snapshot, &entry)) {
+        if (Core_EqualsI(entry.szExeFile, RESTARTER) && restarterCount < (int)ARRAYSIZE(restarters)) {
+            restarters[restarterCount++] = entry.th32ProcessID;
+        } else if (Core_EqualsI(entry.szExeFile, L"Claude.exe") && ProcessOpensProfile(entry.th32ProcessID, stock, &arguments[count])) {
+            pids[count] = entry.th32ProcessID;
+            parents[count++] = entry.th32ParentProcessID;
+        }
+    }
+    CloseHandle(snapshot);
+    for (i = 0; i < count; i++) {
+        BOOL known = FALSE, isParent = FALSE;
+        for (j = 0; j < restarterCount && !known; j++) known = parents[i] == restarters[j] && !arguments[i];
+        for (j = 0; j < count; j++) {
+            known |= j != i && parents[i] == pids[j];
+            isParent |= j != i && parents[j] == pids[i];
+        }
+        if (!known) return NULL;
+        if (!isParent) last = pids[i];
+    }
+    return last ? OpenProcess(SYNCHRONIZE, FALSE, last) : NULL;
 }
 
 /* The profile's Claude, which has just exited, starts again by itself ("Restart
@@ -354,11 +395,11 @@ BOOL Claude_StartsAgain(const Profile *profile)
 {
     PROCESSENTRY32W entry;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    BOOL more, found = FALSE;
+    BOOL more, arguments, found = FALSE;
     if (snapshot == INVALID_HANDLE_VALUE) return FALSE;
     entry.dwSize = sizeof entry;
     for (more = Process32FirstW(snapshot, &entry); more && !found; more = Process32NextW(snapshot, &entry))
-        found = Core_EqualsI(entry.szExeFile, L"Claude.exe") && ProcessOpensProfile(entry.th32ProcessID, profile);
+        found = Core_EqualsI(entry.szExeFile, L"Claude.exe") && ProcessOpensProfile(entry.th32ProcessID, profile, &arguments);
     CloseHandle(snapshot);
     return found;
 }

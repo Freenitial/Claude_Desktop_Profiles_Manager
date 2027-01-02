@@ -13,6 +13,12 @@
  * What they do is in sessionedit.c; colors, fonts, rows, buttons and boxes
  * come from theme.c, as everywhere.
  *
+ * The search box filters the titles and folders at once. What the sessions
+ * say is searched only when asked for, by the line under what was found
+ * (sessiontext.c: it reads every conversation): the sessions found then come
+ * under In the text, each with the piece of its last message that has the
+ * words, and two arrows that show the one before or after.
+ *
  * It follows the disk without polling: a thread waits for folder
  * notifications on each profile's session entries and config.json and on
  * the transcripts folder (while one of them is missing, on its nearest
@@ -29,6 +35,8 @@
 #include <commctrl.h>
 #include <limits.h>
 #include <shellapi.h>
+#include <stdlib.h>
+#include <usp10.h>
 #include <windowsx.h>
 
 #define MAX_COLLAPSED  128
@@ -38,7 +46,12 @@
 #define WATCH_MAX      (2 * MAX_PROFILES + 1)
 #define NODE_STARRED   (-1)             /* tree lParam: >= 0 a row, else a folder (-2 - group) */
 #define NODE_NONE      ((LPARAM)INT_MIN)   /* no row of the tree */
+#define NODE_TEXT      (NODE_NONE + 1)  /* the folder of the sessions that say the words searched */
+#define NODE_ASK       (NODE_NONE + 2)  /* the line that asks for them */
+#define NODE_UNMATCHED (NODE_NONE + 3)  /* a line of text: no title matches */
+#define NODE_UNSAID    (NODE_NONE + 4)  /* a line of text: no session says the words */
 #define STARRED_KEY    L"*starred"      /* folder keys that are no path start with '*' (GroupKey) */
+#define TEXT_KEY       L"*text"
 #define IDM_ACTION     0x5000           /* menu commands: IDM_ACTION + action * MAX_PROFILES + profile */
 #define SLOW_LOAD_MS   1000             /* a snapshot read slower than this is logged even when nothing changed */
 #define READ_PACE_MS   500              /* the least time from a snapshot to the next one a notification asks for */
@@ -48,13 +61,24 @@
 #define FOLDER_ROW_LINE_TENTHS 19       /* a folder's row: 1.9 lines of text, at least a heading's line and the padding */
 #define BADGE_LINE_QUARTERS    3        /* a profile's badge in the details: three quarters of a line of text */
 #define FIRST_PART_PAD_THIRDS  5        /* the first profile's part below the details' line: five thirds of the padding */
+#define ARROW_DIPS             20       /* an arrow of a row under In the text, half as high as the row */
+#define ARROW_INSET_DIPS       2        /* around the two arrows */
+#define ARROW_TIMER            1        /* an arrow held down goes on */
+#define ARROW_FIRST_MS         400
+#define ARROW_NEXT_MS          70
+#define SLIDE_MS               160      /* from one piece of text to the next */
 
 /* Tree rows are measured in units (the tree's item height): a session is
  * SESSION_UNITS high, a folder FOLDER_UNITS, plus GAP_UNITS of room above it
- * after the first folder. */
+ * after the first folder. Under In the text, a session has two lines. The
+ * line that asks for the text has a line across its room. */
 #define SESSION_UNITS  5
 #define FOLDER_UNITS   6
 #define GAP_UNITS      2
+#define TEXT_UNITS     9
+#define ASK_GAP_UNITS  4
+
+typedef enum RowPlace { PLACE_FOLDER, PLACE_STARRED, PLACE_TEXT } RowPlace;   /* the kind of folder a session's row is under */
 
 typedef enum Action {
     ACT_OPEN, ACT_RENAME, ACT_STAR, ACT_REMOVE, ACT_KEEP, ACT_SHARE, ACT_COPY, ACT_SHOW_FOLDER, ACT_DELETE_ALL,
@@ -82,8 +106,22 @@ typedef struct ChipRef {                /* a control of the details by what it d
 typedef struct TreeNodeKey {            /* a row of the tree, found again after a refill */
     WCHAR key[MAX_PATH];                /* a session's key, or a folder's (GroupKey); "" for none */
     BOOL  folder;
-    BOOL  inStarred;                    /* a session's row under Starred */
+    RowPlace place;                     /* of a session's row */
 } TreeNodeKey;
+
+typedef struct ArrowRef {               /* an arrow of a row under In the text */
+    WCHAR key[SESSION_ID_CCH];          /* its session; "": none */
+    int   step;                         /* -1: the place before, 1: the next one */
+} ArrowRef;
+
+typedef struct TextSlide {              /* a row's piece of text giving way to another */
+    WCHAR       key[SESSION_ID_CCH];    /* its session; "": none */
+    int         step;
+    ULONGLONG   started;
+    CoreExcerpt before;
+} TextSlide;
+
+typedef enum TextSearch { TEXT_NOT_ASKED, TEXT_SEARCHING, TEXT_SEARCHED } TextSearch;
 
 typedef struct WatchedFolder {          /* one folder notification of the watcher */
     WCHAR dir[MAX_PATH];
@@ -167,6 +205,12 @@ typedef struct SessionsView {
     WatchPlan     planned;              /* what the snapshot shown asks to watch */
     WCHAR         collapsed[MAX_COLLAPSED][MAX_PATH];   /* folders the user folded, by GroupKey */
     int           collapsedCount;
+    TextSearch    textSearch;           /* of the search box's words in what the sessions shown say */
+    int           textKnown;            /* the sessions that have their answer (SessionText_Known) */
+    int           textProgress;         /* of the reading, in thousandths */
+    int           textFound;            /* the sessions under In the text */
+    ArrowRef      hotArrow, pressedArrow;
+    TextSlide     slide;
     ULONGLONG     waitingChangesTried[MAX_PROFILES];   /* each profile's waiting changes as last tried in vain (WaitingChangesState) */
 } SessionsView;
 
@@ -247,10 +291,16 @@ static BOOL Matches(const SessionRow *row, int profile)
     return Core_ContainsI(ShownTitle(row, profile), g_view.filter) || Core_ContainsI(name, g_view.filter) || Core_ContainsI(row->cwd, g_view.filter);
 }
 
-static BOOL RowVisibleIn(const SessionRow *row, int profile)
+/* Listed there, among the sessions shown: the archived ones only when asked for. */
+static BOOL ListedIn(const SessionRow *row, int profile)
 {
     const SessionEntry *entry = EntryOf(row, profile);
-    return entry && (g_view.showArchived || !entry->archived) && Matches(row, profile);
+    return entry && (g_view.showArchived || !entry->archived);
+}
+
+static BOOL RowVisibleIn(const SessionRow *row, int profile)
+{
+    return ListedIn(row, profile) && Matches(row, profile);
 }
 
 static int SelectedRow(void)
@@ -275,9 +325,21 @@ static const WCHAR *StarredName(void)
     return TR(L"\x2605  Starred");
 }
 
+/* A project folder's group; of the nodes that have none, no valid one. */
 static int NodeGroup(LPARAM node)
 {
     return node == NODE_STARRED ? -1 : (int)(-2 - node);
+}
+
+/* A line of the tree that is no session and holds none. */
+static BOOL IsLine(LPARAM node)
+{
+    return node == NODE_ASK || node == NODE_UNMATCHED || node == NODE_UNSAID;
+}
+
+static RowPlace PlaceUnder(LPARAM folder)
+{
+    return folder == NODE_STARRED ? PLACE_STARRED : folder == NODE_TEXT ? PLACE_TEXT : PLACE_FOLDER;
 }
 
 static int BitCount(DWORD bits)
@@ -640,28 +702,34 @@ static LPARAM NodeParam(HTREEITEM item)
     return item && TreeView_GetItem(g_view.tree, &query) ? query.lParam : NODE_NONE;
 }
 
-/* The key of tree node `node`; `inStarred`: a session's row under Starred. */
-static void NodeKey(LPARAM node, BOOL inStarred, TreeNodeKey *out)
+/* The key of tree node `node`; `place`: a session's. */
+static void NodeKey(LPARAM node, RowPlace place, TreeNodeKey *out)
 {
     out->key[0] = 0;
     out->folder = node < 0;
-    out->inStarred = node >= 0 && inStarred;
+    out->place = node >= 0 ? place : PLACE_FOLDER;
     if (node == NODE_STARRED) StringCchCopyW(out->key, ARRAYSIZE(out->key), STARRED_KEY);
+    else if (node == NODE_TEXT) StringCchCopyW(out->key, ARRAYSIZE(out->key), TEXT_KEY);
     else if (node < 0 && node != NODE_NONE && NodeGroup(node) < g_view.set.groupCount) GroupKey(NodeGroup(node), out->key, ARRAYSIZE(out->key));
     else if (node >= 0 && node < g_view.set.rowCount) StringCchCopyW(out->key, ARRAYSIZE(out->key), g_view.set.rows[node].key);
 }
 
+static RowPlace PlaceOf(HTREEITEM item)
+{
+    return PlaceUnder(NodeParam(TreeView_GetParent(g_view.tree, item)));
+}
+
 static void ItemKey(HTREEITEM item, TreeNodeKey *out)
 {
-    NodeKey(NodeParam(item), NodeParam(TreeView_GetParent(g_view.tree, item)) == NODE_STARRED, out);
+    NodeKey(NodeParam(item), PlaceOf(item), out);
 }
 
 static BOOL SameNode(const TreeNodeKey *one, const TreeNodeKey *other)
 {
-    return one->key[0] && one->folder == other->folder && one->inStarred == other->inStarred && Core_EqualsI(one->key, other->key);
+    return one->key[0] && one->folder == other->folder && one->place == other->place && Core_EqualsI(one->key, other->key);
 }
 
-/* Two rows of one session (in its folder or under Starred). */
+/* Two rows of one session (in its folder, under Starred or In the text). */
 static BOOL SameSession(const TreeNodeKey *one, const TreeNodeKey *other)
 {
     return one->key[0] && !one->folder && !other->folder && Core_EqualsI(one->key, other->key);
@@ -714,7 +782,7 @@ static void PutBackOnTop(HTREEITEM item)
                      MAKEWPARAM(SB_THUMBPOSITION, (WORD)min(max(0, rc.top + g_view.topRowOffset), SHRT_MAX)), 0);
 }
 
-static HTREEITEM AddNode(HTREEITEM parent, const WCHAR *text, LPARAM param)
+static HTREEITEM AddNode(HTREEITEM parent, const WCHAR *text, LPARAM param, int units)
 {
     TVINSERTSTRUCTW ins;
     ZeroMemory(&ins, sizeof ins);
@@ -723,7 +791,7 @@ static HTREEITEM AddNode(HTREEITEM parent, const WCHAR *text, LPARAM param)
     ins.itemex.mask = TVIF_TEXT | TVIF_PARAM | TVIF_INTEGRAL;
     ins.itemex.pszText = (LPWSTR)text;
     ins.itemex.lParam = param;
-    ins.itemex.iIntegral = param < 0 ? FOLDER_UNITS + GAP_UNITS : SESSION_UNITS;
+    ins.itemex.iIntegral = units;
     return TreeView_InsertItem(g_view.tree, &ins);
 }
 
@@ -804,11 +872,11 @@ static void ForgetNeighbors(void)
     g_view.neighbor[0].key[0] = g_view.neighbor[1].key[0] = 0;
 }
 
-static void MatchNode(RefillMatch *match, HTREEITEM item, LPARAM node, BOOL inStarred)
+static void MatchNode(RefillMatch *match, HTREEITEM item, LPARAM node, RowPlace place)
 {
     TreeNodeKey key;
     int direction;
-    NodeKey(node, inStarred, &key);
+    NodeKey(node, place, &key);
     if (SameNode(&key, &g_view.selection)) match->selected = item;
     else if (SameSession(&key, &g_view.selection)) match->sameSession = item;
     for (direction = 0; direction < 2; direction++)
@@ -825,6 +893,55 @@ static HTREEITEM FirstShownSession(void)
     for (folder = TreeView_GetRoot(g_view.tree); folder; folder = TreeView_GetNextSibling(g_view.tree, folder))
         if (TreeView_GetItemState(g_view.tree, folder, TVIS_EXPANDED) & TVIS_EXPANDED) return TreeView_GetChild(g_view.tree, folder);
     return NULL;
+}
+
+static void TitleMissing(WCHAR *out, size_t cch)
+{
+    const int p = ShownProfileIndex();
+    StringCchPrintfW(out, cch, TR(L"No session of \x201C%s\x201D matches \x201C%s\x201D."), p >= 0 ? ProfileAt(p)->name : L"", g_view.filter);
+}
+
+/* The words of the search box can be looked for in what the sessions say. */
+static BOOL CanSearchText(int p)
+{
+    CoreWords words;
+    int r;
+    if (p < 0 || !Core_MakeWords(g_view.filter, &words)) return FALSE;
+    for (r = 0; r < g_view.set.rowCount; r++)
+        if (g_view.set.rows[r].transcript && ListedIn(&g_view.set.rows[r], p)) return TRUE;
+    return FALSE;
+}
+
+/* Under what the titles gave: the line that asks for what the sessions say,
+ * then those found there, the most recent first, or that there are none. */
+static void AddTextRows(RefillMatch *match, int p)
+{
+    WCHAR text[512];
+    HTREEITEM folder, item;
+    const WCHAR *key;
+    int known, r;
+    g_view.textFound = 0;
+    if (!CanSearchText(p)) return;
+    if (g_view.textSearch == TEXT_NOT_ASKED) {
+        StringCchPrintfW(text, ARRAYSIZE(text), TR(L"Search \x201C%s\x201D in the text of the conversations"), g_view.filter);
+        AddNode(TVI_ROOT, text, NODE_ASK, ASK_GAP_UNITS + SESSION_UNITS);
+        return;
+    }
+    folder = AddNode(TVI_ROOT, TR(L"In the text"), NODE_TEXT, FOLDER_UNITS + GAP_UNITS);
+    for (known = g_view.textKnown - 1; known >= 0; known--) {
+        if (!SessionText_Places(known, &key) || (r = SessionStore_FindRow(&g_view.set, key)) < 0 || !ListedIn(&g_view.set.rows[r], p)) continue;
+        item = AddNode(folder, ShownTitle(&g_view.set.rows[r], p), r, TEXT_UNITS);
+        MatchNode(match, item, r, PLACE_TEXT);
+        g_view.textFound++;
+    }
+    if (!g_view.textFound && g_view.textSearch == TEXT_SEARCHED) {
+        TreeView_DeleteItem(g_view.tree, folder);
+        StringCchPrintfW(text, ARRAYSIZE(text), TR(L"\x201C%s\x201D is not in the text of the conversations."), g_view.filter);
+        AddNode(TVI_ROOT, text, NODE_UNSAID, GAP_UNITS + SESSION_UNITS);
+        return;
+    }
+    MatchNode(match, folder, NODE_TEXT, PLACE_FOLDER);
+    ExpandUnlessFolded(folder);
 }
 
 /* The tree filled again for the shown profile. The row selected stays
@@ -849,6 +966,7 @@ static void FillTree(void)
     if (p >= 0) {
         /* Prepending in reverse order avoids the tree walking the existing
          * siblings for every insertion into a large project. */
+        AddTextRows(&match, p);
         for (r = g_view.set.rowCount - 1; r >= 0; r--) {
             const SessionRow *row = &g_view.set.rows[r];
             if (!RowVisibleIn(row, p)) continue;
@@ -856,30 +974,34 @@ static void FillTree(void)
                 ExpandUnlessFolded(folder);
                 group = row->group;
                 SessionStore_GroupName(&g_view.set, group, name, ARRAYSIZE(name));
-                folder = AddNode(TVI_ROOT, name, -2 - group);
-                MatchNode(&match, folder, -2 - group, FALSE);
+                folder = AddNode(TVI_ROOT, name, -2 - group, FOLDER_UNITS + GAP_UNITS);
+                MatchNode(&match, folder, -2 - group, PLACE_FOLDER);
             }
-            item = AddNode(folder, ShownTitle(row, p), r);
-            MatchNode(&match, item, r, FALSE);
+            item = AddNode(folder, ShownTitle(row, p), r, SESSION_UNITS);
+            MatchNode(&match, item, r, PLACE_FOLDER);
         }
         ExpandUnlessFolded(folder);
         if (g_view.starredCount) {
-            folder = AddNode(TVI_ROOT, StarredName(), NODE_STARRED);
-            MatchNode(&match, folder, NODE_STARRED, FALSE);
+            folder = AddNode(TVI_ROOT, StarredName(), NODE_STARRED, FOLDER_UNITS + GAP_UNITS);
+            MatchNode(&match, folder, NODE_STARRED, PLACE_FOLDER);
             for (r = g_view.set.rowCount - 1; r >= 0; r--) {
                 const SessionRow *row = &g_view.set.rows[r];
                 if (!RowVisibleIn(row, p) || !StarredIn(EntryOf(row, p))) continue;
-                item = AddNode(folder, ShownTitle(row, p), r);
-                MatchNode(&match, item, r, TRUE);
+                item = AddNode(folder, ShownTitle(row, p), r, SESSION_UNITS);
+                MatchNode(&match, item, r, PLACE_STARRED);
             }
             ExpandUnlessFolded(folder);
         }
-        if (TreeView_GetRoot(g_view.tree)) {
+        if (NodeParam(TreeView_GetRoot(g_view.tree)) == NODE_ASK) {
+            WCHAR text[512];
+            TitleMissing(text, ARRAYSIZE(text));
+            AddNode(TVI_ROOT, text, NODE_UNMATCHED, SESSION_UNITS);
+        } else if (TreeView_GetRoot(g_view.tree)) {   /* no room above the first row */
             TVITEMEXW top;
             ZeroMemory(&top, sizeof top);
             top.mask = TVIF_INTEGRAL;
             top.hItem = TreeView_GetRoot(g_view.tree);
-            top.iIntegral = FOLDER_UNITS;
+            top.iIntegral = NodeParam(top.hItem) == NODE_UNSAID ? SESSION_UNITS : FOLDER_UNITS;
             SendMessageW(g_view.tree, TVM_SETITEMW, 0, (LPARAM)&top);
         }
     }
@@ -916,18 +1038,51 @@ static void FillTree(void)
     g_view.filling = FALSE;
 }
 
+/* Where a row under In the text has its parts: on its first line the
+ * session's title and folder, then which of its places it shows; at its end,
+ * with more than one place, two arrows one above the other; on its second
+ * line the piece of text. Drawing, the mouse and the tips share it. */
+typedef struct TextRowLayout {
+    RECT title, place, excerpt;
+    RECT arrow[2];                      /* up, down; empty with one place */
+} TextRowLayout;
+
+static void LayoutTextRow(HDC dc, const RECT *row, int places, TextRowLayout *layout)
+{
+    const int dpi = (int)GetDpiForWindow(g_view.dlg), inset = MulDiv(ARROW_INSET_DIPS, dpi, 96), width = MulDiv(ARROW_DIPS, dpi, 96);
+    const int left = row->left + 2 * g_view.indent + g_view.pad / 2, line = row->top + SESSION_UNITS * g_view.unit;
+    int right = row->right - g_view.pad;
+    WCHAR text[32];
+    ZeroMemory(layout, sizeof *layout);
+    if (places > 1) {
+        SetRect(&layout->arrow[0], row->right - inset - width, row->top + inset, row->right - inset, (row->top + row->bottom) / 2);
+        SetRect(&layout->arrow[1], row->right - inset - width, layout->arrow[0].bottom, row->right - inset, row->bottom - inset);
+        right = layout->arrow[0].left - g_view.pad / 2;
+        /* As wide as its longest: the title does not move while the places go by. */
+        StringCchPrintfW(text, ARRAYSIZE(text), L"%d/%d", places, places);
+        SetRect(&layout->place, right - TextWidth(dc, THEME_FONT_TEXT, text), row->top, right, line);
+    }
+    SetRect(&layout->title, left, row->top, max(left, places > 1 ? layout->place.left - g_view.pad : right), line);
+    SetRect(&layout->excerpt, left, line - g_view.unit / 2, max(left, right), row->bottom - g_view.unit / 2);
+}
+
 /* Drawing and tooltip measurement share the title's space, including the
  * folder count or a session's archived/waiting suffix. */
-static RECT TreeTitleBounds(HDC dc, const RECT *row, int level, LPARAM node, WCHAR *tail, size_t cch)
+static RECT TreeTitleBounds(HDC dc, const RECT *row, int level, LPARAM node, RowPlace place, WCHAR *tail, size_t cch)
 {
     RECT title = *row;
     title.left += (level + 1) * g_view.indent + g_view.pad / 2;
     title.right -= g_view.pad;
     tail[0] = 0;
-    if (node < 0) {
-        StringCchPrintfW(tail, cch, L"%d", FolderCount(node));
+    if (node == NODE_TEXT || (node < 0 && !IsLine(node))) {
+        StringCchPrintfW(tail, cch, L"%d", node == NODE_TEXT ? g_view.textFound : FolderCount(node));
         title.right -= TextWidth(dc, THEME_FONT_TEXT, tail) + g_view.pad;
-    } else if (node < g_view.set.rowCount) {
+    } else if (node >= 0 && node < g_view.set.rowCount && place == PLACE_TEXT) {
+        TextRowLayout layout;
+        int shown, places;
+        LayoutTextRow(dc, row, SessionText_Place(g_view.set.rows[node].key, &shown, &places) ? places : 1, &layout);
+        title = layout.title;
+    } else if (node >= 0 && node < g_view.set.rowCount) {
         const SessionEntry *entry = EntryOf(&g_view.set.rows[node], ShownProfileIndex());
         StringCchCopyW(tail, cch, entry && entry->pending ? TR(L"  \x00B7  waiting") :
                                     entry && entry->archived ? TR(L"  \x00B7  archived") : L"");
@@ -936,28 +1091,252 @@ static RECT TreeTitleBounds(HDC dc, const RECT *row, int level, LPARAM node, WCH
     return title;
 }
 
+/* ------------------------------------------------- what the sessions say */
+
+static int PartWidth(HDC dc, ThemeFont role, const WCHAR *text, int length)
+{
+    SIZE extent = { 0, 0 };
+    HGDIOBJ old = SelectObject(dc, Font(role));
+    GetTextExtentPoint32W(dc, text, length, &extent);
+    SelectObject(dc, old);
+    return extent.cx;
+}
+
+/* `length` characters of `text` from x on, their baseline on `baseline`;
+ * returns where they end. */
+static int TextPart(HDC dc, ThemeFont role, COLORREF color, const WCHAR *text, int length, int x, int baseline)
+{
+    HGDIOBJ old = SelectObject(dc, Font(role));
+    SetTextColor(dc, color);
+    ExtTextOutW(dc, x, baseline - g_view.fontAscent[role], 0, NULL, text, (UINT)length, NULL);
+    SelectObject(dc, old);
+    return x + PartWidth(dc, role, text, length);
+}
+
+typedef struct ExcerptLine {            /* a piece of text as it fits on a row */
+    WCHAR text[ARRAYSIZE(((CoreExcerpt *)0)->text) + 2];
+    int   length, words, wordsLength;
+} ExcerptLine;
+
+/* A letter that is drawn with the one before it (a vowel mark of Hindi, an
+ * accent on its own): the words found are drawn with the whole of it. */
+static BOOL JoinsBefore(WCHAR c)
+{
+    WORD type = 0;
+    return GetStringTypeW(CT_CTYPE3, &c, 1, &type) && (type & (C3_NONSPACING | C3_DIACRITIC | C3_VOWELMARK)) && !(type & C3_ALPHA);
+}
+
+/* `excerpt` in `width` px: the words always show, what is before them on two
+ * fifths of the room at most, or on what the text after them leaves. */
+static void FitExcerpt(HDC dc, const CoreExcerpt *excerpt, int width, ExcerptLine *line)
+{
+    const WCHAR *words = excerpt->text + excerpt->words, *after;
+    const int dots = TextWidth(dc, THEME_FONT_TEXT, L"\x2026");
+    int from = 0, wordsLength = excerpt->wordsLength, afterLength, fit, room, most;
+    BOOL cutBefore = excerpt->cutBefore, cutAfter = excerpt->cutAfter;
+    HGDIOBJ old;
+    SIZE size;
+    while (words[wordsLength] && JoinsBefore(words[wordsLength])) wordsLength++;
+    after = words + wordsLength;
+    afterLength = (int)wcslen(after);
+    room = max(0, width - PartWidth(dc, THEME_FONT_STRONG, words, wordsLength));
+    most = max(room * 2 / 5, room - PartWidth(dc, THEME_FONT_TEXT, after, afterLength) - (cutAfter ? dots : 0));
+    while (from < excerpt->words && PartWidth(dc, THEME_FONT_TEXT, excerpt->text + from, excerpt->words - from) + (cutBefore ? dots : 0) > most) {
+        /* A whole word less; where no space parts them, a letter. */
+        const WCHAR *space = wcschr(excerpt->text + from, L' ');
+        from = space && space < words ? (int)(space - excerpt->text) + 1 : from + (IS_HIGH_SURROGATE(excerpt->text[from]) ? 2 : 1);
+        cutBefore = TRUE;
+    }
+    room -= PartWidth(dc, THEME_FONT_TEXT, excerpt->text + from, excerpt->words - from) + (cutBefore ? dots : 0);
+    old = SelectObject(dc, Font(THEME_FONT_TEXT));
+    if (!GetTextExtentExPointW(dc, after, afterLength, max(0, room), &fit, NULL, &size)) fit = 0;
+    if (fit < afterLength || cutAfter) {
+        if (!GetTextExtentExPointW(dc, after, afterLength, max(0, room - dots), &fit, NULL, &size)) fit = 0;
+        cutAfter = TRUE;
+        if (fit && IS_HIGH_SURROGATE(after[fit - 1])) fit--;
+        while (fit && after[fit - 1] == L' ') fit--;
+    }
+    SelectObject(dc, old);
+    line->words = excerpt->words - from + (cutBefore ? 1 : 0);
+    line->wordsLength = wordsLength;
+    StringCchPrintfW(line->text, ARRAYSIZE(line->text), L"%s%.*s%.*s%s", cutBefore ? L"\x2026" : L"", excerpt->words - from + wordsLength, excerpt->text + from,
+                     fit, after, cutAfter ? L"\x2026" : L"");
+    line->length = (int)wcslen(line->text);
+}
+
+/* Whether `text` has letters read from right to left, and, in `*first`,
+ * whether its first letter is one: the text is then read that way, whatever
+ * the interface's language. */
+static BOOL HasRightToLeft(const WCHAR *text, int length, BOOL *first)
+{
+    WORD types[ARRAYSIZE(((ExcerptLine *)0)->text)];
+    BOOL found = FALSE, started = FALSE;
+    int i;
+    *first = FALSE;
+    if (length <= 0 || !GetStringTypeW(CT_CTYPE2, text, length, types)) return FALSE;
+    for (i = 0; i < length; i++) {
+        if (types[i] == C2_RIGHTTOLEFT) found = TRUE;
+        if (!started && (types[i] == C2_RIGHTTOLEFT || types[i] == C2_LEFTTORIGHT)) {
+            started = TRUE;
+            *first = types[i] == C2_RIGHTTOLEFT;
+        }
+    }
+    return found;
+}
+
+/* A text with Arabic, Urdu or Hebrew in it: Windows orders its letters, so
+ * it is drawn whole, then its words again in their color where they came. */
+static void DrawOrderedLine(HDC dc, const ExcerptLine *line, BOOL rightToLeft, COLORREF color, COLORREF wordsColor, int x, int baseline)
+{
+    SCRIPT_STRING_ANALYSIS analysis = NULL;
+    HGDIOBJ old = SelectObject(dc, Font(THEME_FONT_TEXT));
+    const int top = baseline - g_view.fontAscent[THEME_FONT_TEXT];
+    int from = 0, to = 0, saved;
+    if (SUCCEEDED(ScriptStringAnalyse(dc, line->text, line->length, line->length * 3 / 2 + 16, -1,
+                                      SSA_GLYPHS | SSA_FALLBACK | SSA_LINK | (rightToLeft ? SSA_RTL : 0), 0, NULL, NULL, NULL, NULL, NULL, &analysis))) {
+        SetTextColor(dc, color);
+        ScriptStringOut(analysis, x, top, 0, NULL, 0, 0, FALSE);
+        if (line->wordsLength && SUCCEEDED(ScriptStringCPtoX(analysis, line->words, FALSE, &from)) &&
+            SUCCEEDED(ScriptStringCPtoX(analysis, line->words + line->wordsLength - 1, TRUE, &to)) && (saved = SaveDC(dc)) != 0) {
+            IntersectClipRect(dc, x + min(from, to), top, x + max(from, to), top + g_view.fontHeight[THEME_FONT_TEXT]);
+            SetTextColor(dc, wordsColor);
+            ScriptStringOut(analysis, x, top, 0, NULL, 0, 0, FALSE);
+            RestoreDC(dc, saved);
+        }
+        ScriptStringFree(&analysis);
+    }
+    SelectObject(dc, old);
+}
+
+/* A piece of text in `rc`, moved down by `down` px and shown by `part` 255ths
+ * over `over` (TextSlide), its words in the color of a link. */
+static void DrawExcerpt(HDC dc, const RECT *rc, const CoreExcerpt *excerpt, COLORREF muted, COLORREF over, int down, int part)
+{
+    ExcerptLine line;
+    const COLORREF color = Theme_Mix(over, muted, part), wordsColor = Theme_Mix(over, Theme_Color(THEME_LINK), part);
+    const int baseline = CenteredBaseline(rc, THEME_FONT_TEXT) + down;
+    int x = rc->left;
+    BOOL rightToLeft;
+    FitExcerpt(dc, excerpt, rc->right - rc->left, &line);
+    if (HasRightToLeft(line.text, line.length, &rightToLeft)) {
+        DrawOrderedLine(dc, &line, rightToLeft, color, wordsColor, x, baseline);
+        return;
+    }
+    x = TextPart(dc, THEME_FONT_TEXT, color, line.text, line.words, x, baseline);
+    x = TextPart(dc, THEME_FONT_STRONG, wordsColor, line.text + line.words, line.wordsLength, x, baseline);
+    TextPart(dc, THEME_FONT_TEXT, color, line.text + line.words + line.wordsLength, line.length - line.words - line.wordsLength, x, baseline);
+}
+
+static BOOL IsArrow(const ArrowRef *arrow, const WCHAR *key, int step)
+{
+    return arrow->key[0] && arrow->step == step && Core_EqualsI(arrow->key, key);
+}
+
+/* One of the two arrows: none goes past the first place or the last one. */
+static void DrawArrow(HDC dc, const RECT *rc, const WCHAR *key, int step, BOOL leads, COLORREF text, COLORREF over)
+{
+    const UINT state = !leads ? THEME_BUTTON_DISABLED : IsArrow(&g_view.pressedArrow, key, step) ? THEME_BUTTON_PRESSED
+                                                     : IsArrow(&g_view.hotArrow, key, step) ? THEME_BUTTON_HOT : 0;
+    Theme_DrawRowButton(g_view.tree, dc, rc, step < 0 ? THEME_ICON_UP : THEME_ICON_DOWN, state, text, over);
+}
+
+/* A session under In the text (TextRowLayout). */
+static void DrawTextRow(HDC dc, const RECT *rc, const SessionRow *row, int p, UINT state, COLORREF text, COLORREF muted)
+{
+    const SessionEntry *entry = EntryOf(row, p);
+    const COLORREF over = Theme_Color(state & THEME_ROW_SELECTED ? THEME_MAIN_BLUE : state & THEME_ROW_HOT ? THEME_PALE_BLUE : THEME_FIELD);
+    WCHAR folder[MAX_PATH], count[32];
+    TextRowLayout layout;
+    CoreExcerpt excerpt;
+    CoreMessage message;
+    int place = 1, places = 1, baseline, room, left;
+    const BOOL found = SessionText_Place(row->key, &place, &places);
+    LayoutTextRow(dc, rc, places, &layout);
+    baseline = CenteredBaseline(&layout.title, THEME_FONT_TEXT);
+    SessionStore_GroupName(&g_view.set, row->group, folder, ARRAYSIZE(folder));
+    room = min(TextWidth(dc, THEME_FONT_TEXT, folder) + g_view.pad * 3 / 2, (layout.title.right - layout.title.left) / 3);
+    left = TextAt(dc, THEME_FONT_TEXT, !row->transcript || (entry && (entry->archived || entry->pendingRemove)) ? muted : text, ShownTitle(row, p),
+                  layout.title.left, layout.title.right - room, baseline);
+    TextAt(dc, THEME_FONT_TEXT, muted, folder, left + g_view.pad * 3 / 2, layout.title.right, baseline);
+    if (places > 1) {
+        StringCchPrintfW(count, ARRAYSIZE(count), L"%d/%d", place, places);
+        TextAt(dc, THEME_FONT_TEXT, muted, count, layout.place.right - TextWidth(dc, THEME_FONT_TEXT, count), layout.place.right, baseline);
+        DrawArrow(dc, &layout.arrow[0], row->key, -1, place > 1, text, over);
+        DrawArrow(dc, &layout.arrow[1], row->key, 1, place < places, text, over);
+    }
+    if (!found || !SessionText_Shown(row->key, &excerpt, &message)) return;
+    if (g_view.slide.key[0] && Core_EqualsI(g_view.slide.key, row->key)) {
+        /* The one before leaves as the next one comes, from the arrow's side; quick, then slower. */
+        const int height = layout.excerpt.bottom - layout.excerpt.top, saved = SaveDC(dc);
+        const double left255 = 255.0 * (1 - min(1.0, (double)(GetTickCount64() - g_view.slide.started) / SLIDE_MS));
+        const int rest = (int)(left255 * left255 / 255 * left255 / 255);   /* of 255: still to go */
+        IntersectClipRect(dc, layout.excerpt.left, layout.excerpt.top, layout.excerpt.right, layout.excerpt.bottom);
+        DrawExcerpt(dc, &layout.excerpt, &g_view.slide.before, muted, over, -g_view.slide.step * height * (255 - rest) / 255, rest);
+        DrawExcerpt(dc, &layout.excerpt, &excerpt, muted, over, g_view.slide.step * height * rest / 255, 255 - rest);
+        RestoreDC(dc, saved);
+        return;
+    }
+    DrawExcerpt(dc, &layout.excerpt, &excerpt, muted, over, 0, 255);
+}
+
+/* The line that asks for what the sessions say: under a line across the
+ * room above it, a text to click. */
+static void DrawAskLine(HDC dc, const RECT *rc, const RECT *room, const RECT *cell, const RECT *title)
+{
+    WCHAR text[512];
+    RECT line = *room;
+    HBRUSH brush = CreateSolidBrush(Theme_Mix(Theme_Color(THEME_FIELD), Theme_Color(THEME_TEXT), 40));
+    line.left += g_view.pad;
+    line.right -= g_view.pad;
+    line.top = (room->top + room->bottom) / 2;
+    line.bottom = line.top + 1;
+    if (brush) {
+        FillRect(dc, &line, brush);
+        DeleteObject(brush);
+    }
+    Theme_DrawIcon(g_view.tree, dc, cell, THEME_ICON_SEARCH, Theme_Color(THEME_LINK));
+    StringCchPrintfW(text, ARRAYSIZE(text), TR(L"Search \x201C%s\x201D in the text of the conversations"), g_view.filter);
+    TextAt(dc, THEME_FONT_TEXT, Theme_Color(THEME_LINK), text, title->left, title->right, CenteredBaseline(rc, THEME_FONT_TEXT));
+}
+
+/* How far the reading is, as a line under In the text. */
+static void DrawTextProgress(HDC dc, const RECT *title, int right, int bottom)
+{
+    const int height = max(2, MulDiv(2, (int)GetDpiForWindow(g_view.dlg), 96));
+    RECT line = { title->left, bottom - height, right, bottom };
+    HBRUSH track = CreateSolidBrush(Theme_Mix(Theme_Color(THEME_FIELD), Theme_Color(THEME_TEXT), 30));
+    if (track) {
+        FillRect(dc, &line, track);
+        DeleteObject(track);
+    }
+    line.right = line.left + MulDiv(line.right - line.left, g_view.textProgress, 1000);
+    FillRect(dc, &line, Theme_Brush(THEME_BRIGHT_BLUE));
+}
+
 /* One row of the tree, in the theme's rows: folders in the heading font
  * with their count in gray, sessions in the text font; in gray a session
  * with no conversation on disk, archived, or with a change waiting. The
  * keyboard's row has the focus cue. */
 static void DrawTreeItem(const NMTVCUSTOMDRAW *customDraw)
 {
-    WCHAR tail[64], name[MAX_PATH];
+    WCHAR tail[64], name[512];
     HDC dc = customDraw->nmcd.hdc;
     HTREEITEM item = (HTREEITEM)customDraw->nmcd.dwItemSpec;
     LPARAM node = customDraw->nmcd.lItemlParam;
     UINT itemState = TreeView_GetItemState(g_view.tree, item, TVIS_SELECTED | TVIS_EXPANDED), state = 0;
-    BOOL hot = (customDraw->nmcd.uItemState & CDIS_HOT) != 0;
+    BOOL hot = (customDraw->nmcd.uItemState & CDIS_HOT) != 0 && node != NODE_UNMATCHED && node != NODE_UNSAID;
     COLORREF text, muted, field = Theme_Color(THEME_FIELD);
-    RECT rc = customDraw->nmcd.rc, cell, title;
+    RECT rc = customDraw->nmcd.rc, cell, title, room = { 0 };
+    const int height = (IsLine(node) ? SESSION_UNITS : FOLDER_UNITS) * g_view.unit;
+    const RowPlace place = PlaceOf(item);
     int p = ShownProfileIndex(), left, right, baseline;
 
     if (itemState & TVIS_SELECTED) state |= THEME_ROW_SELECTED;
     if (hot) state |= THEME_ROW_HOT;
     /* A folder's room above it stays blank, out of its selection. */
-    if (node < 0 && rc.bottom - rc.top > FOLDER_UNITS * g_view.unit) {
-        RECT room = rc;
-        room.bottom = rc.top = rc.bottom - FOLDER_UNITS * g_view.unit;
+    if (node < 0 && rc.bottom - rc.top > height) {
+        room = rc;
+        room.bottom = rc.top = rc.bottom - height;
         Theme_DrawRow(g_view.tree, dc, &room, 0, field);
     }
     text = Theme_DrawRow(g_view.tree, dc, &rc, state, field);
@@ -967,15 +1346,25 @@ static void DrawTreeItem(const NMTVCUSTOMDRAW *customDraw)
     cell.left = rc.left + customDraw->iLevel * g_view.indent;
     cell.right = cell.left + g_view.indent;
     right = rc.right - g_view.pad;
-    title = TreeTitleBounds(dc, &rc, customDraw->iLevel, node, tail, ARRAYSIZE(tail));
+    title = TreeTitleBounds(dc, &rc, customDraw->iLevel, node, place, tail, ARRAYSIZE(tail));
 
-    if (node < 0) {
+    if (node == NODE_ASK) {
+        DrawAskLine(dc, &rc, &room, &cell, &title);
+    } else if (node == NODE_UNMATCHED || node == NODE_UNSAID) {
+        if (node == NODE_UNMATCHED) TitleMissing(name, ARRAYSIZE(name));
+        else StringCchPrintfW(name, ARRAYSIZE(name), TR(L"\x201C%s\x201D is not in the text of the conversations."), g_view.filter);
+        TextAt(dc, THEME_FONT_TEXT, muted, name, rc.left + g_view.pad, right, CenteredBaseline(&rc, THEME_FONT_TEXT));
+    } else if (node < 0) {
         if (node == NODE_STARRED) StringCchCopyW(name, ARRAYSIZE(name), StarredName());
+        else if (node == NODE_TEXT) StringCchCopyW(name, ARRAYSIZE(name), TR(L"In the text"));
         else SessionStore_GroupName(&g_view.set, NodeGroup(node), name, ARRAYSIZE(name));
         Theme_DrawTreeGlyph(g_view.tree, dc, &cell, state, (itemState & TVIS_EXPANDED) != 0);
         baseline = CenteredBaseline(&rc, THEME_FONT_HEADING);
         left = TextAt(dc, THEME_FONT_HEADING, text, name, title.left, title.right, baseline);
         TextAt(dc, THEME_FONT_TEXT, muted, tail, left + g_view.pad, right, baseline);
+        if (node == NODE_TEXT && g_view.textSearch == TEXT_SEARCHING) DrawTextProgress(dc, &title, right, rc.bottom);
+    } else if (node < g_view.set.rowCount && place == PLACE_TEXT) {
+        DrawTextRow(dc, &rc, &g_view.set.rows[node], p, state, text, muted);
     } else if (node < g_view.set.rowCount) {
         const SessionRow *row = &g_view.set.rows[node];
         const SessionEntry *entry = EntryOf(row, p);
@@ -1014,7 +1403,7 @@ static void EmptyText(WCHAR *out, size_t cch)
         if (entry->archived) archived++;
     }
     if (listed && g_view.filter[0])
-        StringCchPrintfW(out, cch, TR(L"No session of \x201C%s\x201D matches \x201C%s\x201D."), name, g_view.filter);
+        TitleMissing(out, cch);
     else if (listed && archived == listed && !g_view.showArchived)
         StringCchPrintfW(out, cch, TR(L"All the sessions of \x201C%s\x201D are archived.\nCheck Show archived to see them."), name);
     else if (source->elsewhere)
@@ -1057,11 +1446,13 @@ static LRESULT TreeCustomDraw(NMTVCUSTOMDRAW *customDraw)
             WCHAR tail[64];
             HTREEITEM parent;
             int level = 0;
-            SelectObject(customDraw->nmcd.hdc, Font(customDraw->nmcd.lItemlParam < 0 ? THEME_FONT_HEADING : THEME_FONT_TEXT));
+            SelectObject(customDraw->nmcd.hdc, Font(customDraw->nmcd.lItemlParam < 0 && !IsLine(customDraw->nmcd.lItemlParam) ? THEME_FONT_HEADING
+                                                                                                                                  : THEME_FONT_TEXT));
             if (GetClientRect(g_view.tree, &row)) {
                 for (parent = TreeView_GetParent(g_view.tree, (HTREEITEM)customDraw->nmcd.dwItemSpec); parent;
                      parent = TreeView_GetParent(g_view.tree, parent)) level++;
-                customDraw->nmcd.rc = TreeTitleBounds(customDraw->nmcd.hdc, &row, level, customDraw->nmcd.lItemlParam, tail, ARRAYSIZE(tail));
+                customDraw->nmcd.rc = TreeTitleBounds(customDraw->nmcd.hdc, &row, level, customDraw->nmcd.lItemlParam,
+                                                      PlaceOf((HTREEITEM)customDraw->nmcd.dwItemSpec), tail, ARRAYSIZE(tail));
             }
             return CDRF_NEWFONT;
         }
@@ -2039,6 +2430,255 @@ static void ShowMenu(POINT pt)
     TakeHeldSnapshot();
 }
 
+/* ------------------------------------------------- the search in the text */
+
+/* The words, the profile or the sessions shown changed: what was found is
+ * that of others. What the conversations say stays in memory. */
+static void ForgetText(void)
+{
+    SessionText_Stop();
+    Theme_Frames(g_view.tree, FALSE);
+    g_view.textSearch = TEXT_NOT_ASKED;
+    g_view.textKnown = g_view.textFound = g_view.textProgress = 0;
+    g_view.hotArrow.key[0] = g_view.pressedArrow.key[0] = g_view.slide.key[0] = 0;
+}
+
+/* Rows of `rows` (an array of a snapshot), the last used first. */
+static int __cdecl CompareRecent(void *rows, const void *a, const void *b)
+{
+    const ULONGLONG one = ((const SessionRow *)rows)[*(const int *)a].lastActivity, other = ((const SessionRow *)rows)[*(const int *)b].lastActivity;
+    return one == other ? *(const int *)a - *(const int *)b : one > other ? -1 : 1;
+}
+
+/* Looks for the search box's words in what the sessions shown say. */
+static void SearchText(void)
+{
+    const int p = ShownProfileIndex();
+    int *rows, r, count = 0;
+    if (g_view.textSearch != TEXT_NOT_ASKED || !CanSearchText(p) ||
+        (rows = (int *)HeapAlloc(GetProcessHeap(), 0, (size_t)g_view.set.rowCount * sizeof *rows)) == NULL)
+        return;
+    for (r = 0; r < g_view.set.rowCount; r++)
+        if (ListedIn(&g_view.set.rows[r], p)) rows[count++] = r;
+    qsort_s(rows, (size_t)count, sizeof *rows, CompareRecent, g_view.set.rows);
+    if (SessionText_Start(g_view.dlg, g_view.filter, &g_view.set, rows, count)) {
+        g_view.textSearch = TEXT_SEARCHING;
+        SetCollapsed(TEXT_KEY, FALSE);
+        /* Asked from the keyboard, the line goes: what it asked for is selected. */
+        if (NodeParam(TreeView_GetSelection(g_view.tree)) == NODE_ASK) NodeKey(NODE_TEXT, PLACE_FOLDER, &g_view.selection);
+        RememberTopRow();
+        FillTree();
+        RedrawDetails(FALSE);
+    }
+    HeapFree(GetProcessHeap(), 0, rows);
+}
+
+/* The folder In the text, NULL while there is none. */
+static HTREEITEM TextFolder(void)
+{
+    HTREEITEM folder;
+    for (folder = TreeView_GetRoot(g_view.tree); folder && NodeParam(folder) != NODE_TEXT; folder = TreeView_GetNextSibling(g_view.tree, folder)) {}
+    return folder;
+}
+
+static void RedrawItem(HTREEITEM item)
+{
+    RECT rc;
+    if (item && TreeView_GetItemRect(g_view.tree, item, &rc, FALSE)) InvalidateRect(g_view.tree, &rc, FALSE);
+}
+
+/* The row of session `key` under In the text, NULL when it is not there. */
+static HTREEITEM TextItem(const WCHAR *key)
+{
+    HTREEITEM folder = TextFolder(), item = folder ? TreeView_GetChild(g_view.tree, folder) : NULL;
+    for (; item; item = TreeView_GetNextSibling(g_view.tree, item)) {
+        const LPARAM r = NodeParam(item);
+        if (r >= 0 && r < g_view.set.rowCount && Core_EqualsI(g_view.set.rows[r].key, key)) return item;
+    }
+    return NULL;
+}
+
+/* WM_APP_SESSIONS_TEXT: more sessions have their answer, or more was read.
+ * Not while a menu or a dialog of an action is open on the rows
+ * (TakeHeldSnapshot comes back to it). The first one found is selected
+ * when no session is: with no title found, or asked from the keyboard. */
+void SessionsView_Text(void)
+{
+    const WCHAR *key;
+    int known, i, found = 0;
+    if (g_view.textSearch != TEXT_SEARCHING || g_view.actionDepth) return;
+    known = SessionText_Known(&g_view.textProgress);
+    for (i = g_view.textKnown; i < known; i++) {
+        if (!SessionText_Places(i, &key)) continue;
+        if (!found++ && !g_view.textFound && (g_view.selection.folder || !g_view.selection.key[0])) {
+            StringCchCopyW(g_view.selection.key, ARRAYSIZE(g_view.selection.key), key);
+            g_view.selection.folder = FALSE;
+            g_view.selection.place = PLACE_TEXT;
+        }
+    }
+    g_view.textKnown = known;
+    if (g_view.textProgress == 1000) g_view.textSearch = TEXT_SEARCHED;
+    if (found || g_view.textSearch == TEXT_SEARCHED) {
+        RememberTopRow();
+        FillTree();
+        RedrawDetails(FALSE);
+    } else {
+        RedrawItem(TextFolder());
+    }
+}
+
+/* Session `key` shows another of its places, the one before (`step` -1) or
+ * the next one: the texts slide. FALSE when there is none. */
+static BOOL StepText(const WCHAR *key, int step)
+{
+    TextSlide slide;
+    CoreMessage message;
+    if (!SessionText_Shown(key, &slide.before, &message) || !SessionText_Step(key, step)) return FALSE;
+    StringCchCopyW(slide.key, ARRAYSIZE(slide.key), key);
+    slide.step = step;
+    slide.started = GetTickCount64();
+    g_view.slide = slide;
+    if (!Theme_Frames(g_view.tree, TRUE)) g_view.slide.key[0] = 0;
+    RedrawItem(TextItem(key));
+    return TRUE;
+}
+
+/* More of a row's message than its line has: who wrote it and when, above.
+ * Over an arrow, nothing comes in the way of the rows. */
+static void TextTip(const WCHAR *key, WCHAR *out, size_t cch)
+{
+    WCHAR date[64], time[32];
+    CoreExcerpt excerpt;
+    CoreMessage message;
+    size_t length;
+    out[0] = 0;
+    if (g_view.hotArrow.key[0] || !SessionText_Shown(key, &excerpt, &message)) return;
+    if (Localize_When(message.time, date, ARRAYSIZE(date), time, ARRAYSIZE(time)))
+        StringCchPrintfW(out, cch, message.fromUser ? TR(L"You, %s %s\n") : TR(L"Claude, %s %s\n"), date, time);
+    length = wcslen(out);
+    StringCchPrintfW(out + length, cch - length, L"%s%s%s", excerpt.cutBefore ? L"\x2026" : L"", excerpt.text, excerpt.cutAfter ? L"\x2026" : L"");
+}
+
+/* The row of the tree under the mouse, its arrow or its room included. */
+static HTREEITEM ItemAtMouse(void)
+{
+    const DWORD position = GetMessagePos();
+    TVHITTESTINFO hit;
+    ZeroMemory(&hit, sizeof hit);
+    hit.pt.x = GET_X_LPARAM(position);
+    hit.pt.y = GET_Y_LPARAM(position);
+    ScreenToClient(g_view.tree, &hit.pt);
+    return TreeView_HitTest(g_view.tree, &hit) ? hit.hItem : NULL;
+}
+
+/* The arrow at `pt`, in the tree; FALSE where there is none. */
+static BOOL ArrowAt(POINT pt, ArrowRef *found)
+{
+    TVHITTESTINFO hit;
+    TextRowLayout layout;
+    RECT rc;
+    HDC dc;
+    LPARAM r;
+    int place, places, i;
+    found->key[0] = 0;
+    ZeroMemory(&hit, sizeof hit);
+    hit.pt = pt;
+    if (!TreeView_HitTest(g_view.tree, &hit) || PlaceOf(hit.hItem) != PLACE_TEXT || (r = NodeParam(hit.hItem)) < 0 || r >= g_view.set.rowCount ||
+        !SessionText_Place(g_view.set.rows[r].key, &place, &places) || places < 2 || !TreeView_GetItemRect(g_view.tree, hit.hItem, &rc, FALSE) ||
+        (dc = GetDC(g_view.tree)) == NULL)
+        return FALSE;
+    LayoutTextRow(dc, &rc, places, &layout);
+    ReleaseDC(g_view.tree, dc);
+    for (i = 0; i < 2; i++)
+        if (PtInRect(&layout.arrow[i], pt)) {
+            StringCchCopyW(found->key, ARRAYSIZE(found->key), g_view.set.rows[r].key);
+            found->step = i ? 1 : -1;
+            return TRUE;
+        }
+    return FALSE;
+}
+
+static void SetArrow(ArrowRef *arrow, const ArrowRef *now)
+{
+    const ArrowRef was = *arrow;
+    if (was.key[0] == now->key[0] && (!was.key[0] || IsArrow(&was, now->key, now->step))) return;
+    *arrow = *now;
+    if (was.key[0]) RedrawItem(TextItem(was.key));
+    if (now->key[0]) RedrawItem(TextItem(now->key));
+}
+
+/* The arrows of the rows under In the text, which the tree knows nothing of:
+ * under the mouse, pressed, held down; and the hand over the line to click. */
+static LRESULT CALLBACK TreeSubclass(HWND tree, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref)
+{
+    static const ArrowRef none = { 0 };
+    ArrowRef arrow;
+    POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+    (void)ref;
+    switch (msg) {
+    case WM_MOUSEMOVE:
+        if (g_view.textFound) {
+            ArrowAt(pt, &arrow);
+            /* While one is pressed, it alone follows the mouse. */
+            if (g_view.pressedArrow.key[0] && !IsArrow(&arrow, g_view.pressedArrow.key, g_view.pressedArrow.step)) arrow.key[0] = 0;
+            SetArrow(&g_view.hotArrow, &arrow);
+            if (g_view.pressedArrow.key[0]) return 0;   /* the mouse is the tree's, wherever it goes */
+            if (arrow.key[0]) {
+                TRACKMOUSEEVENT track = { sizeof track, TME_LEAVE, tree, 0 };
+                TrackMouseEvent(&track);
+            }
+        }
+        break;
+    case WM_MOUSELEAVE:
+        SetArrow(&g_view.hotArrow, &none);
+        break;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        if (!g_view.textFound || !ArrowAt(pt, &arrow)) break;
+        SetFocus(tree);
+        TreeView_SelectItem(tree, TextItem(arrow.key));
+        SetCapture(tree);
+        SetArrow(&g_view.hotArrow, &arrow);
+        SetArrow(&g_view.pressedArrow, &arrow);
+        if (StepText(arrow.key, arrow.step)) SetTimer(tree, ARROW_TIMER, ARROW_FIRST_MS, NULL);
+        return 0;
+    case WM_TIMER:
+        if (wp != ARROW_TIMER) break;
+        if (!g_view.pressedArrow.key[0]) KillTimer(tree, ARROW_TIMER);
+        else if (!IsArrow(&g_view.hotArrow, g_view.pressedArrow.key, g_view.pressedArrow.step)) return 0;   /* off it: it waits */
+        else if (StepText(g_view.pressedArrow.key, g_view.pressedArrow.step)) SetTimer(tree, ARROW_TIMER, ARROW_NEXT_MS, NULL);
+        else KillTimer(tree, ARROW_TIMER);
+        return 0;
+    case WM_LBUTTONUP:
+        if (!g_view.pressedArrow.key[0]) break;
+        ReleaseCapture();
+        return 0;
+    case WM_CAPTURECHANGED:
+        KillTimer(tree, ARROW_TIMER);
+        SetArrow(&g_view.pressedArrow, &none);
+        break;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && NodeParam(ItemAtMouse()) == NODE_ASK) {
+            SetCursor(LoadCursorW(NULL, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_THEME_FRAME:
+        if (GetTickCount64() - g_view.slide.started >= SLIDE_MS || !g_view.slide.key[0]) {
+            Theme_Frames(tree, FALSE);
+            RedrawItem(TextItem(g_view.slide.key));
+            g_view.slide.key[0] = 0;
+        } else {
+            RedrawItem(TextItem(g_view.slide.key));
+        }
+        return 0;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(tree, TreeSubclass, id);
+        break;
+    }
+    return DefSubclassProc(tree, msg, wp, lp);
+}
+
 /* --------------------------------------------------------------- watcher */
 
 #define WATCH_EVERYTHING (FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE)
@@ -2494,6 +3134,7 @@ void SessionsView_Init(HWND dlg)
     SetWindowSubclass(g_view.details, DetailsSubclass, 1, 0);
     if (g_view.parts) SetWindowSubclass(g_view.parts, DetailsSubclass, 1, 0);
     SendMessageW(g_view.search, EM_LIMITTEXT, ARRAYSIZE(g_view.filter) - 1, 0);
+    SetWindowSubclass(g_view.tree, TreeSubclass, 1, 0);
 }
 
 BOOL SessionsView_Shown(void)
@@ -2614,6 +3255,7 @@ void SessionsView_Ready(BOOL allowChanges)
      * snapshot: ask now (it also lets the watcher notify again). */
     if (InterlockedCompareExchange(&g_reloadMessagePending, 0, 0)) RequestLoad(FALSE);
     g_view.accepting = FALSE;
+    SessionsView_Text();               /* what was found while an action held it back */
 }
 
 void SessionsView_Enter(const ClaudePackage *pkg, const WCHAR *folder)
@@ -2621,7 +3263,10 @@ void SessionsView_Enter(const ClaudePackage *pkg, const WCHAR *folder)
     size_t i;
     int shownProfile;
     g_view.pkg = pkg;
-    if (folder && !Core_EqualsI(folder, g_view.folder)) ForgetNeighbors();
+    if (folder && !Core_EqualsI(folder, g_view.folder)) {
+        ForgetNeighbors();
+        ForgetText();
+    }
     if (folder) StringCchCopyW(g_view.folder, ARRAYSIZE(g_view.folder), folder);
     SessionsView_Warm(&g_view.profilesToRead);
     SessionsView_Ready(TRUE);          /* before the view shows: it renders once, below */
@@ -2671,12 +3316,15 @@ BOOL SessionsView_Command(WPARAM wp)
 {
     switch (LOWORD(wp)) {
     case IDOK:   /* Enter */
-        if (g_view.shown && GetFocus() == g_view.tree && SelectedRow() >= 0) RunAction(ACT_OPEN, -1);
-        return g_view.shown;
+        if (!g_view.shown) return FALSE;
+        if (GetFocus() == g_view.search || (GetFocus() == g_view.tree && NodeParam(TreeView_GetSelection(g_view.tree)) == NODE_ASK)) SearchText();
+        else if (GetFocus() == g_view.tree && SelectedRow() >= 0) RunAction(ACT_OPEN, -1);
+        return TRUE;
     case IDC_S_SEARCH:
         if (HIWORD(wp) == EN_CHANGE && g_view.shown) {
             GetWindowTextW(g_view.search, g_view.filter, ARRAYSIZE(g_view.filter));
             ForgetNeighbors();
+            ForgetText();
             FillTree();
             RedrawDetails(FALSE);
         }
@@ -2684,6 +3332,7 @@ BOOL SessionsView_Command(WPARAM wp)
     case IDC_S_ARCHIVED:
         if (HIWORD(wp) == BN_CLICKED && g_view.shown) {
             g_view.showArchived = SendMessageW(g_view.archived, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            ForgetText();
             CountSessions();
             InvalidateRect(g_view.profiles, NULL, FALSE);
             FillTree();
@@ -2699,6 +3348,7 @@ BOOL SessionsView_Command(WPARAM wp)
             if (i >= 0 && i < g_view.set.profiles.count) {
                 StringCchCopyW(g_view.folder, ARRAYSIZE(g_view.folder), ProfileAt((int)i)->folder);
                 ForgetNeighbors();
+                ForgetText();
                 FillTree();
                 RedrawDetails(FALSE);
             }
@@ -2733,6 +3383,7 @@ BOOL SessionsView_ContextMenu(HWND from, LPARAM pos)
         ScreenToClient(g_view.tree, &hit.pt);
         if (!TreeView_HitTest(g_view.tree, &hit) || !(hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT | TVHT_ONITEMINDENT | TVHT_ONITEMBUTTON)))
             return TRUE;   /* below the rows: no session to act on */
+        if (IsLine(NodeParam(hit.hItem))) return TRUE;
         TreeView_SelectItem(g_view.tree, hit.hItem);
     }
     if (NodeParam(TreeView_GetSelection(g_view.tree)) >= 0) ShowMenu(pt);
@@ -2765,19 +3416,28 @@ BOOL SessionsView_Notify(const NMHDR *header, LRESULT *result)
         }
         return TRUE;
     }
+    case NM_CLICK:
+        if (NodeParam(ItemAtMouse()) == NODE_ASK) SearchText();
+        return TRUE;
+    case TVN_SELCHANGINGW: {
+        const NMTREEVIEWW *change = (const NMTREEVIEWW *)header;
+        *result = change->action == TVC_BYMOUSE && IsLine(change->itemNew.lParam);   /* a line is clicked, not selected */
+        return TRUE;
+    }
     case TVN_KEYDOWN: {
         const NMTVKEYDOWN *key = (const NMTVKEYDOWN *)header;
         int r = SelectedRow();
         const SessionEntry *entry = r >= 0 ? EntryOf(&g_view.set.rows[r], ShownProfileIndex()) : NULL;
         if (ListedAndKept(entry) && key->wVKey == VK_F2) RunAction(ACT_RENAME, -1);
         else if (ListedAndKept(entry) && key->wVKey == VK_DELETE) RunAction(ACT_REMOVE, -1);
+        else if (r >= 0 && key->wVKey == VK_F3 && g_view.selection.place == PLACE_TEXT) StepText(g_view.set.rows[r].key, GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
         return TRUE;
     }
     case TVN_SELCHANGEDW: {
         const NMTREEVIEWW *change = (const NMTREEVIEWW *)header;
         TreeNodeKey key;
         if (!g_view.filling) {
-            NodeKey(change->itemNew.lParam, NodeParam(TreeView_GetParent(g_view.tree, change->itemNew.hItem)) == NODE_STARRED, &key);
+            NodeKey(change->itemNew.lParam, PlaceOf(change->itemNew.hItem), &key);
             SetSelection(&key);
             g_view.hot.window = g_view.pressed.window = NULL;
             RedrawDetails(FALSE);
@@ -2788,7 +3448,7 @@ BOOL SessionsView_Notify(const NMHDR *header, LRESULT *result)
         const NMTREEVIEWW *change = (const NMTREEVIEWW *)header;
         TreeNodeKey key;
         if (!g_view.filling && change->itemNew.lParam < 0 && (change->action == TVE_COLLAPSE || change->action == TVE_EXPAND)) {
-            NodeKey(change->itemNew.lParam, FALSE, &key);
+            NodeKey(change->itemNew.lParam, PLACE_FOLDER, &key);
             SetCollapsed(key.key, change->action == TVE_COLLAPSE);
         }
         return TRUE;
@@ -2797,7 +3457,9 @@ BOOL SessionsView_Notify(const NMHDR *header, LRESULT *result)
         NMTVGETINFOTIPW *tip = (NMTVGETINFOTIPW *)header;
         WCHAR date[64], time[32];
         if (tip->cchTextMax <= 0) return TRUE;
-        if (tip->lParam >= 0 && tip->lParam < g_view.set.rowCount) {
+        if (tip->lParam >= 0 && tip->lParam < g_view.set.rowCount && PlaceOf(tip->hItem) == PLACE_TEXT) {
+            TextTip(g_view.set.rows[tip->lParam].key, tip->pszText, (size_t)tip->cchTextMax);
+        } else if (tip->lParam >= 0 && tip->lParam < g_view.set.rowCount) {
             const SessionRow *row = &g_view.set.rows[tip->lParam];
             const WCHAR *title = ShownTitle(row, ShownProfileIndex());
             const WCHAR *noConversation = row->transcript ? L"" : TR(L"\nNo conversation on disk");
@@ -2805,7 +3467,7 @@ BOOL SessionsView_Notify(const NMHDR *header, LRESULT *result)
                 StringCchPrintfW(tip->pszText, (size_t)tip->cchTextMax, TR(L"%s\nLast used %s %s%s"), title, date, time, noConversation);
             else
                 StringCchPrintfW(tip->pszText, (size_t)tip->cchTextMax, L"%s%s", title, noConversation);
-        } else if (tip->lParam < NODE_STARRED && tip->lParam != NODE_NONE && NodeGroup(tip->lParam) < g_view.set.groupCount) {
+        } else if (tip->lParam < NODE_STARRED && NodeGroup(tip->lParam) < g_view.set.groupCount) {
             int group = NodeGroup(tip->lParam);
             if (g_view.set.groups[group].path[0]) StringCchCopyW(tip->pszText, (size_t)tip->cchTextMax, g_view.set.groups[group].path);
             else SessionStore_GroupName(&g_view.set, group, tip->pszText, (size_t)tip->cchTextMax);
@@ -2834,6 +3496,8 @@ void SessionsView_Destroy(void)
 {
     StopWatching();
     StopLoader();
+    SessionText_Free();
+    Theme_Frames(g_view.tree, FALSE);
     SessionStore_Free(&g_view.set);
     Theme_FreeFonts(&g_view.fonts);
     if (g_view.icons) ImageList_Destroy(g_view.icons);

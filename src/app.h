@@ -65,6 +65,7 @@
 /* The taskbar's pin list (taskbar-pin.c). */
 #define REG_TASKBAND       L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband"
 #define TASKBAR_WINDOW_CLASS L"Shell_TrayWnd"   /* the primary taskbar */
+#define TASKBAR_BANDS_CLASS  L"ReBarWindow32"   /* in it, the window that holds its buttons */
 
 #define WATCH_MUTEX_PREFIX L"Local\\ClaudeDesktopProfilesManager.Watch."
 #define WATCH_QUIT_EVENT   L"Local\\ClaudeDesktopProfilesManager.WatchQuit"
@@ -190,6 +191,7 @@ int          Core_SelectTargets(int count, const ULONGLONG *signInTicks, ULONGLO
 BOOL         Core_ArgsSelectProfile(const WCHAR *args, const WCHAR *folder);
 BOOL         Core_ArgsReferenceDir(const WCHAR *args, const WCHAR *dir);
 BOOL         Core_CommandOpensProfile(const WCHAR *commandLine, const Profile *profile);
+BOOL         Core_CommandHasArguments(const WCHAR *commandLine);
 BOOL         Core_NamesClaudePackage(const WCHAR *text);
 BOOL         Core_LinkOpensProfile(const LinkInfo *link, const Profile *profile);
 BOOL         Core_IsOurExe(const WCHAR *path);
@@ -220,6 +222,31 @@ SessionEntryKind Core_SessionEntryKind(const char *json, size_t len);
 BOOL         Core_JsonSetMember(const char *json, size_t len, const char *key, const char *raw, char *out, size_t cap, size_t *outLen);
 BOOL         Core_JsonAddMembers(const char *json, size_t len, const char *from, size_t fromLen, char *out, size_t cap, size_t *outLen);
 BOOL         Core_JsonQuote(const WCHAR *text, char *out, size_t cap);
+
+/* What a conversation says, line by line of its transcript, and what is
+ * looked for in it (sessiontext.c). */
+typedef struct CoreMessage {
+    BOOL      fromUser;                /* written by the user, else Claude's answer */
+    ULONGLONG time;                    /* ms since 1970; 0: not told */
+    GUID      id;                      /* the same in every transcript it is copied to; zeros: none */
+} CoreMessage;
+
+#define CORE_WORDS_MAX 128
+typedef struct CoreWords {             /* what is looked for, each character in its two cases, in UTF-8 */
+    int count;
+    struct { char form[2][4]; BYTE length[2]; } at[CORE_WORDS_MAX];
+} CoreWords;
+
+typedef struct CoreExcerpt {           /* a piece of a message around words found in it */
+    WCHAR text[1200];
+    int   words, wordsLength;          /* where they are in `text` */
+    BOOL  cutBefore, cutAfter;         /* the message starts before, ends after */
+} CoreExcerpt;
+
+size_t       Core_MessageText(const char *line, size_t len, char *out, size_t cap, CoreMessage *message);
+BOOL         Core_MakeWords(const WCHAR *typed, CoreWords *words);
+size_t       Core_FindWords(const char *text, size_t len, size_t from, const CoreWords *words, size_t *foundLen);
+void         Core_Excerpt(const char *message, size_t len, size_t at, size_t foundLen, CoreExcerpt *excerpt);
 BOOL         Core_ProjectDirName(const WCHAR *cwd, WCHAR *out, size_t cch);
 BOOL         Core_IsUuid(const WCHAR *id);
 BOOL         Core_ResumeLink(const WCHAR *sessionId, WCHAR *out, size_t cch);
@@ -281,6 +308,7 @@ char     *Util_ReadFile(const WCHAR *path, DWORD maxBytes, BOOL tail, DWORD *len
 char     *Util_ReadStart(const WCHAR *path, DWORD maxBytes, DWORD *len);
 BOOL      Util_WriteWhole(HANDLE file, const char *data, size_t length);
 BOOL      Util_SaveFile(const WCHAR *path, const char *data, size_t length, const Profile *closed, BOOL there);
+HWND      Util_Taskbar(void);                          /* the primary taskbar */
 HANDLE    Util_Lock(const WCHAR *name, DWORD milliseconds);
 void      Util_Unlock(HANDLE lock);
 BOOL      Util_ExtendedPath(const WCHAR *path, WCHAR *out, size_t cch);   /* the \\?\ form, for paths past MAX_PATH */
@@ -297,6 +325,9 @@ void    Claude_UpdateRunning(ProfileList *list);
 void    Claude_RefreshRunning(Profile *profile);
 BOOL    Claude_IsRunning(const Profile *profile);
 BOOL    Claude_StartsAgain(const Profile *profile);
+HANDLE  Claude_StartedByWindows(const Profile *stock);
+#define CLAUDE_LOCK_FILE  L"lockfile"   /* in the data folder of a Claude that runs */
+#define CLAUDE_PLACE_KEPT L"ClaudeDesktopProfilesManager.PlaceKept"   /* a property of the window kept in the place of Main's */
 BOOL    Claude_LastSignInStart(const ClaudePackage *pkg, const Profile *profile, ULONGLONG *ticks);
 BOOL    Claude_IsSignedOut(const Profile *profile);
 BOOL    Claude_ClosedForUpdate(const ClaudePackage *pkg, const Profile *profile);
@@ -312,6 +343,7 @@ BOOL   ClaudeUpdate_IsUnderWay(void);
 void   ClaudeUpdate_HoldStarts(void);
 void   ClaudeUpdate_ReleaseStarts(void);
 HANDLE ClaudeUpdate_HeldUntil(void);      /* NULL: starts are not held back; to be closed */
+void   ClaudeUpdate_KeepMainClosed(const ClaudePackage *pkg, const Profile *stock);
 
 /* ------------------------------------------------------------ profiles.c */
 
@@ -578,6 +610,23 @@ int          SessionStore_LoadPending(const Profile *p, PendingEdit *edits, int 
 const WCHAR *SessionStore_RowTitle(const SessionSet *set, const SessionRow *row);           /* "": untitled */
 void         SessionStore_GroupName(const SessionSet *set, int group, WCHAR *out, size_t cch);
 
+typedef struct TranscriptPlace {
+    WCHAR id[SESSION_ID_CCH];
+    WCHAR path[LONG_PATH_CCH];
+} TranscriptPlace;
+void         SessionStore_PlaceTranscripts(TranscriptPlace *places, int count);   /* the path of each that has none yet; "": not on disk */
+
+/* ---------------------------------------------------------- sessiontext.c */
+
+BOOL         SessionText_Start(HWND window, const WCHAR *typed, const SessionSet *set, const int *rows, int count);
+void         SessionText_Stop(void);
+int          SessionText_Known(int *progress);                           /* the sessions that have their answer, from the first one given */
+int          SessionText_Places(int known, const WCHAR **key);           /* how many times the words are in one of them */
+BOOL         SessionText_Place(const WCHAR *key, int *place, int *places);
+BOOL         SessionText_Shown(const WCHAR *key, CoreExcerpt *excerpt, CoreMessage *message);
+BOOL         SessionText_Step(const WCHAR *key, int step);
+void         SessionText_Free(void);
+
 /* ---------------------------------------------------------- sessionedit.c */
 
 typedef enum CopyResult { COPY_MADE, COPY_CANCELLED, COPY_FAILED } CopyResult;
@@ -608,11 +657,13 @@ BOOL         SessionEdit_Measure(const SessionSet *set, ULONGLONG *bytes, HANDLE
 
 #define WM_APP_SESSIONS (WM_APP + 12)   /* to the manager: session entries or transcripts changed on disk */
 #define WM_APP_SESSIONS_READY (WM_APP + 13) /* background session snapshot ready for the window */
+#define WM_APP_SESSIONS_TEXT (WM_APP + 15)  /* the search in what the sessions say: more of them have their answer, or more is read */
 
 void         SessionsView_Init(HWND dlg);
 void         SessionsView_Warm(const ProfileList *profiles);
 void         SessionsView_SetProfiles(const ProfileList *profiles);
 void         SessionsView_Ready(BOOL allowChanges);
+void         SessionsView_Text(void);                /* WM_APP_SESSIONS_TEXT */
 void         SessionsView_Enter(const ClaudePackage *pkg, const WCHAR *folder);   /* pkg: the manager's, kept current, read at each use */
 void         SessionsView_Leave(void);
 BOOL         SessionsView_Shown(void);
@@ -695,8 +746,11 @@ typedef enum ThemeColor {
     THEME_BRIGHT_BLUE,  /* a selected row's frame; a button under the mouse or pressed */
     THEME_PALE_BLUE,    /* a row or a button under the mouse */
     THEME_SEPARATOR,    /* a line between two parts of a window */
+    THEME_LINK,         /* a text to click */
     THEME_COLORS
 } ThemeColor;
+
+typedef enum ThemeIcon { THEME_ICON_SEARCH, THEME_ICON_UP, THEME_ICON_DOWN, THEME_ICONS } ThemeIcon;
 
 #define THEME_ROW_SELECTED 0x1
 #define THEME_ROW_HOT      0x2
@@ -748,7 +802,10 @@ COLORREF Theme_Color(ThemeColor color);
 HBRUSH   Theme_Brush(ThemeColor color);
 COLORREF Theme_DrawRow(HWND owner, HDC dc, const RECT *rc, UINT state, COLORREF around);   /* returns the text color */
 COLORREF Theme_RowMuted(UINT state);
+COLORREF Theme_Mix(COLORREF from, COLORREF to, int part);   /* `part` 255ths of the way */
 void     Theme_DrawTreeGlyph(HWND tree, HDC dc, const RECT *cell, UINT state, BOOL open);   /* a folder's arrow; state: THEME_ROW_* */
+void     Theme_DrawIcon(HWND owner, HDC dc, const RECT *rc, ThemeIcon icon, COLORREF color);
+void     Theme_DrawRowButton(HWND owner, HDC dc, const RECT *rc, ThemeIcon icon, UINT state, COLORREF text, COLORREF over);   /* THEME_BUTTON_* */
 void     Theme_DrawFocusCue(HWND owner, HDC dc, const RECT *row);   /* the keyboard's row, after keyboard use only */
 void     Theme_DrawButton(HWND owner, HDC dc, const RECT *rc, const WCHAR *text, HFONT font, UINT state, UINT format);
 void     Theme_DrawDropDown(HWND owner, HDC dc, const RECT *rc, const WCHAR *text, HFONT font, UINT state);   /* THEME_BUTTON_* */
@@ -765,6 +822,8 @@ HDC      Theme_BufferBegin(ThemeBuffer *buffer, HDC target, const RECT *rc);
 void     Theme_BufferEnd(ThemeBuffer *buffer);
 void     Theme_SetScrollRow(HWND control, int rowPx);   /* how far a wheel line scrolls, 0: one row of the control */
 int      Theme_ScrollTarget(HWND window, WPARAM request, int linePx);   /* the position a WM_VSCROLL asks of a window scrolled by the pixel */
+#define  WM_THEME_FRAME (WM_APP + 0x55)   /* to a window whose own animation runs (Theme_Frames): the screen was refreshed */
+BOOL     Theme_Frames(HWND window, BOOL run);
 HWND     Theme_SmoothView(HWND control);   /* a list or tree scrolled by the pixel; returns the view, which has its place */
 void     Theme_Follow(HWND dialog, UINT msg, WPARAM wp, LPARAM lp);
 void     Theme_Apply(HWND dialog);   /* what it keeps on the dialog goes with the dialog */

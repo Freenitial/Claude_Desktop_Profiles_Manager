@@ -7,6 +7,9 @@
  * the last Claude has closed it brings the old version back, which Windows
  * ends by force 30 s later; after that it fails, and holds the update back by
  * some 2 s (all measured). So a start waits for the end.
+ *
+ * Then Windows starts Claude once, as Claude's updater asked it to, without
+ * saying for which profile: that is Main, even when it was closed.
  */
 #include "app.h"
 #include <roapi.h>
@@ -152,4 +155,110 @@ HANDLE ClaudeUpdate_HeldUntil(void)
         held = NULL;
     }
     return held;
+}
+
+/* ------------------------------------------- Main, closed before an update */
+
+#define PLACE_MUTEX   L"Local\\ClaudeDesktopProfilesManager.MainKeptClosed"
+#define PLACE_KEPT_MS 180000   /* the update ends within 2 min, and Windows starts Claude within one more */
+
+/* The place of a Claude that runs, as a second one looks for it: a window
+ * named after its data folder, and a lock file in it. The second one sends the
+ * window its command line and ends when the answer is TRUE. Refused, it looks
+ * again, finds neither and starts. */
+static Profile g_stock;                                /* Main, while its place is kept */
+static HANDLE g_placeMutex, g_placeLock = INVALID_HANDLE_VALUE;   /* one process keeps it */
+static HANDLE g_sentAway, g_sentAwayWait;              /* the Claude it was kept from, looked at until it ends */
+
+static void GiveLockBack(void)
+{
+    if (g_placeLock != INVALID_HANDLE_VALUE) CloseHandle(g_placeLock);   /* Windows deletes the file */
+    g_placeLock = INVALID_HANDLE_VALUE;
+}
+
+static void ForgetSentAway(void)
+{
+    if (g_sentAwayWait) UnregisterWaitEx(g_sentAwayWait, INVALID_HANDLE_VALUE);
+    if (g_sentAway) CloseHandle(g_sentAway);
+    g_sentAway = g_sentAwayWait = NULL;
+}
+
+static void CALLBACK SentAwayEnded(void *window, BOOLEAN timedOut)
+{
+    (void)timedOut;
+    PostMessageW((HWND)window, WM_CLOSE, 0, 0);
+}
+
+static LRESULT CALLBACK PlaceProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    switch (message) {
+    case WM_COPYDATA:
+        ForgetSentAway();
+        if ((g_sentAway = Claude_StartedByWindows(&g_stock)) != NULL) {
+            Util_Log(L"%s stays closed: Windows was opening it after the Claude update", g_stock.folder);
+            /* It still looks at the lock file before it ends. */
+            RegisterWaitForSingleObject(&g_sentAwayWait, g_sentAway, SentAwayEnded, window, INFINITE, WT_EXECUTEONLYONCE);
+            return TRUE;
+        }
+        Util_Log(L"%s opens: it was asked for", g_stock.folder);
+        GiveLockBack();
+        SetWindowTextW(window, L"");   /* at once, as it looks again */
+        PostMessageW(window, WM_CLOSE, 0, 0);
+        return FALSE;
+    case WM_TIMER:
+        DestroyWindow(window);
+        return 0;
+    case WM_NCDESTROY:
+        RemovePropW(window, CLAUDE_PLACE_KEPT);
+        ForgetSentAway();
+        GiveLockBack();
+        CloseHandle(g_placeMutex);
+        g_placeMutex = NULL;
+        break;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+static HWND TakePlace(const Profile *stock)
+{
+    WCHAR path[MAX_PATH];
+    WNDCLASSW windowClass = { 0 };
+    HWND window;
+    if (!stock->storageDir[0] || FAILED(StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\" CLAUDE_LOCK_FILE, stock->storageDir))) return NULL;
+    windowClass.lpfnWndProc = PlaceProc;
+    windowClass.hInstance = GetModuleHandleW(NULL);
+    windowClass.lpszClassName = L"Chrome_MessageWindow";
+    RegisterClassW(&windowClass);   /* it stays from one update to the next */
+    window = CreateWindowExW(0, windowClass.lpszClassName, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, windowClass.hInstance, NULL);
+    if (!window) return NULL;
+    /* Opened as Claude does, which a Claude that runs refuses; the folder is
+     * never made. The window is marked before it is named: this program does
+     * not take it for a Claude. Run as administrator, it would not hear the
+     * Claude that asks. */
+    g_placeLock = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (g_placeLock != INVALID_HANDLE_VALUE && SetPropW(window, CLAUDE_PLACE_KEPT, window) &&
+        ChangeWindowMessageFilterEx(window, WM_COPYDATA, MSGFLT_ALLOW, NULL) && SetTimer(window, 1, PLACE_KEPT_MS, NULL) &&
+        SetWindowTextW(window, stock->dataDir))
+        return window;
+    DestroyWindow(window);
+    return NULL;
+}
+
+/* In the watcher of another profile, closed for an update that Main was not
+ * open for: the Claude that Windows alone starts for Main ends before it shows
+ * anything. Any other opens as usual. The caller pumps messages. */
+void ClaudeUpdate_KeepMainClosed(const ClaudePackage *pkg, const Profile *stock)
+{
+    if (g_placeMutex || Claude_IsRunning(stock) || Claude_ClosedForUpdate(pkg, stock)) return;
+    g_placeMutex = CreateMutexW(NULL, FALSE, PLACE_MUTEX);
+    if (g_placeMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(g_placeMutex);
+        g_placeMutex = NULL;
+    }
+    if (!g_placeMutex) return;
+    g_stock = *stock;
+    if (TakePlace(stock)) return;
+    Util_Log(L"%s cannot be kept closed after the Claude update", stock->folder);
+    if (g_placeMutex) CloseHandle(g_placeMutex);
+    g_placeMutex = NULL;
 }

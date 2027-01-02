@@ -1,9 +1,7 @@
 /*
- * Unit tests for src/taskbar-pin.c: the pin list's entries, their records,
- * the edits of the list and their commit, on private values and files only:
- * the user's pin list, pins folder and Explorer are never touched. Built and
- * run by build.cmd (linked with the program's objects); exits non-zero when a
- * check fails.
+ * Unit tests for src/taskbar-pin.c, on private values and files only: the
+ * user's pins and Explorer are never touched. Built and run by build.cmd (linked
+ * with the program's objects); exits non-zero when a check fails.
  */
 #include "../src/app.h"
 #include <stdio.h>
@@ -12,7 +10,7 @@
 #include <propsys.h>
 #include <propkey.h>
 
-/* A record in the taskbar's own form: a link holding an ID list, which may point to a link. */
+/* A record that fits an entry. */
 #define WINDOWS_RECORD_FLAGS ((DWORD)(SLDF_HAS_ID_LIST | SLDF_ALLOW_LINK_TO_LINK))
 #define LIST_VERSION          3
 #define FIXTURE_CAPACITY      16384
@@ -503,17 +501,17 @@ typedef struct MemoryRegistry MemoryRegistry;
 typedef void (*MemoryChange)(MemoryRegistry *registry);
 
 /* The pin list's values in memory. A write may fail on purpose, and a read
- * may first change the values, as Explorer saving its own list would. */
+ * may first change the values. */
 struct MemoryRegistry {
     MemoryValue values[VALUE_COUNT];
     int writes, failures[3];
     BOOL failAfterStore;
-    int pinsRead[2], countCalls;        /* what Windows answers when it counts the pins: before a write, then after */
+    int pinsRead[2], countCalls;        /* the count of the pins: before a write, then after */
     int written[16], writtenCount;      /* the values written or erased, in order */
     int reads[VALUE_COUNT];             /* each value's reads so far */
     int changedValue, changeAtReads[3]; /* before these reads of that value (from 1)... */
     MemoryChange change;                /* ...this happens to the values */
-    MemoryValue saved[2];               /* a list and its records Explorer saves */
+    MemoryValue saved[2];               /* a list saved meanwhile */
 };
 
 static int MemoryIndex(const WCHAR *name)
@@ -763,7 +761,7 @@ static void TestCommitFailures(void)
     Check("write: a list of another form is never written over", hr == HRESULT_FROM_WIN32(ERROR_INVALID_DATA) && registry.writes == 0 &&
           memcmp(registry.values, before.values, sizeof registry.values) == 0);
 
-    /* Explorer saved the list after it was read: nothing is written. */
+    /* The list changed after it was read: nothing is written. */
     SeedMemoryRegistry(&registry, FALSE);
     read = registry;
     StoreValue(&registry.values[RECORDS_VALUE], REG_BINARY, kRecordsAfter, sizeof kRecordsAfter);
@@ -779,9 +777,7 @@ static void TestCommitFailures(void)
     Check("write: a commit needs its base", TaskbarPin_CommitPrepared(&io, NULL, &values, &result) == E_INVALIDARG);
 }
 
-/* The records go first, but when entries leave the list: at no time are
- * there fewer records than entries. The change counter goes last, as the
- * taskbar writes it. */
+/* The order of the values written. */
 static void TestWriteOrder(void)
 {
     static MemoryRegistry registry;
@@ -822,7 +818,7 @@ static void ValueDisappears(MemoryRegistry *registry)
     registry->values[registry->changedValue].exists = FALSE;
 }
 
-/* Explorer may change a value between the query of its size and its read. */
+/* A value may change while it is read. */
 static void TestSnapshotRereads(void)
 {
     static MemoryRegistry registry;
@@ -1058,9 +1054,8 @@ static BOOL ReadLinkState(const WCHAR *path, int *showCommand, WCHAR *icon, WCHA
     return SUCCEEDED(hr);
 }
 
-/* The entry pinning `path` with `appId`, retired when `removed`; with
- * `damaged`, its AppID block written short, its last WORD after it, as some
- * Windows versions leave it. */
+/* The entry pinning `path` with `appId`, retired when `removed`, damaged
+ * with `damaged`. */
 static size_t PathEntry(const WCHAR *path, const WCHAR *appId, BOOL removed, BOOL damaged, BYTE *out, size_t cap)
 {
     PIDLIST_ABSOLUTE pidl = NULL;
@@ -1138,7 +1133,7 @@ static BOOL CacheResolves(const BYTE *data, size_t len, const WCHAR *target)
     return ok;
 }
 
-/* A record of the form Windows writes, resolving to the pinned file itself. */
+/* A record resolving to the pinned file itself. */
 static BOOL WindowsRecord(const BYTE *data, size_t len, const WCHAR *lnk)
 {
     return data && len >= 0x4C && Get32(data) == 0x4C && (Get32(data + 0x14) & WINDOWS_RECORD_FLAGS) == WINDOWS_RECORD_FLAGS &&
@@ -1229,8 +1224,7 @@ static void TestRecords(const BYTE *active, size_t activeSize)
         FreeBytes(&cache);
     }
 
-    /* A record in Windows' form, made for the ID list of another shortcut the
-     * entry pinned before. */
+    /* A record made for another shortcut. */
     olderSize = PathEntry(g_files.older, g_files.id, FALSE, FALSE, older, sizeof older);
     if (Prepared("records: an older entry built", olderSize != 0) &&
         Prepared("records: its record built", SUCCEEDED(TaskbarPin_BuildRecord(older, olderSize, &built, &builtLen)))) {
@@ -1362,8 +1356,7 @@ static void TestRetiredPin(void)
     FreeBytes(&cache);
 }
 
-/* A pin of ours whose shortcut is gone: pinning another profile still works,
- * and the gone pin gets the record Windows would build, from its entry. */
+/* A pin of ours whose shortcut is gone: pinning another profile still works. */
 static void TestGonePin(const BYTE *gone, size_t goneSize)
 {
     WCHAR other[MAX_PATH], otherId[AUMID_CCH];
@@ -1425,8 +1418,8 @@ static void TestAppsFolderEntry(void)
     ILFree(native);
 }
 
-/* Explorer saves its own list while an edit is under way: the values and
- * `saved` trade places. */
+/* The list is saved while an edit is under way: the values and `saved` trade
+ * places. */
 static void ExplorerSaves(MemoryRegistry *registry)
 {
     static MemoryValue swap[2];
@@ -1468,7 +1461,7 @@ static void TestEditRetries(void)
                                             MakeFixtureEntry(&otherB, g_files.secondOtherFile, L"Unrelated.B", FALSE, FALSE) &&
                                             SUCCEEDED(TaskbarPin_BuildRecord(ours.bytes, ours.size, &ourRecord, &ourRecordLen))))
         goto done;
-    /* The list read holds ours, then A; Explorer saves B, ours, A meanwhile. */
+    /* The list read holds ours, then A; another is saved meanwhile. */
     StartBytes(&readListBytes, readList, sizeof readList);
     Append(&readListBytes, ours.bytes, ours.size);
     Append(&readListBytes, otherA.bytes, otherA.size);
@@ -1496,8 +1489,7 @@ static void TestEditRetries(void)
                                         !savedRecordBytes.overflow && !expectedListBytes.overflow && !expectedRecordBytes.overflow))
         goto done;
 
-    /* Each attempt reads the list twice, and its write twice more: Explorer
-     * saves right before the first attempt's write... */
+    /* The list changes right before the first write... */
     for (savesBeforeEveryWrite = FALSE; savesBeforeEveryWrite <= TRUE; savesBeforeEveryWrite++) {
         SeedPinValues(&registry, readList, readListBytes.len, readRecords, readRecordBytes.len);
         StoreValue(&registry.saved[0], REG_BINARY, savedList, (DWORD)savedListBytes.len);
@@ -1525,8 +1517,8 @@ done:
     FreeBytes(&ourRecord);
 }
 
-/* Windows' own count of the pins: a list it reads otherwise is not touched,
- * and one it does not read whole any more is put back. */
+/* A list that is not counted as it is read is not touched, and one that is
+ * no longer whole is put back. */
 static void TestWindowsCount(void)
 {
     static const struct { const char *name; int before, after; BOOL kept; int counts; } kCases[] = {
@@ -1578,7 +1570,6 @@ static void TestWindowsCount(void)
                               : memcmp(registry.values, before.values, sizeof registry.values) == 0));
     }
 
-    /* An entry Windows retired is none of its pins. */
     StartBytes(&listBytes, list, sizeof list);
     Append(&listBytes, retired.bytes, retired.size);
     Append(&listBytes, ours.bytes, ours.size);
@@ -1600,8 +1591,7 @@ done:
     FreeBytes(&ourRecord);
 }
 
-/* The user's own list, only read: Windows reads no more pins than there are
- * entries here. */
+/* The user's own list, only read. */
 static void TestUserList(void)
 {
     int read, entries, retired;

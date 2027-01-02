@@ -62,7 +62,7 @@ typedef struct LayoutFixture {
     LinkStatus links;
     MainFooter footer;
     /* What sessions.c did through the window. */
-    int reloadRequests, openPrompts;
+    int reloadRequests, openPrompts, openMenus;
     HWND lastPrompt;
     WCHAR promptText[512];
 } LayoutFixture;
@@ -516,6 +516,12 @@ static INT_PTR CALLBACK FixtureProc(HWND dialog, UINT message, WPARAM wp, LPARAM
         case WM_APP_SESSIONS_READY:
             SessionsView_Ready(TRUE);
             return TRUE;
+        case WM_APP_SESSIONS_TEXT:
+            SessionsView_Text();
+            return TRUE;
+        case WM_CONTEXTMENU:
+            if (SessionsView_ContextMenu((HWND)wp, lp)) return TRUE;
+            break;
         case WM_NOTIFY:
             if (!SessionsView_Notify((const NMHDR *)lp, &result)) break;
             SetWindowLongPtrW(dialog, DWLP_MSGRESULT, result);
@@ -528,6 +534,10 @@ static INT_PTR CALLBACK FixtureProc(HWND dialog, UINT message, WPARAM wp, LPARAM
             break;
         case WM_ENTERIDLE:
             if (wp == MSGF_DIALOGBOX) ClosePrompt(fixture, (HWND)lp);
+            if (wp == MSGF_MENU) {   /* read, then closed without a choice */
+                fixture->openMenus++;
+                EndMenu();
+            }
             break;
         }
     }
@@ -2738,6 +2748,166 @@ static void CheckSessionsDoubleClick(SessionsFixture *sessions)
     PumpMessages();
 }
 
+/* ------------------------------------------- the search in the sessions' text */
+
+/* What session `index` of the fixture says: its transcript, written anew. */
+static BOOL WriteTalk(SessionsFixture *sessions, int index, const char *const *said, int count)
+{
+    WCHAR id[SESSION_ID_CCH], path[MAX_PATH];
+    char text[4096] = "", line[512];
+    int i;
+    SessionId(index, id, ARRAYSIZE(id));
+    for (i = 0; i < count; i++) {
+        StringCchPrintfA(line, sizeof line, "{\"type\":\"user\",\"uuid\":\"00000000-0000-4000-8000-0000000000%02d\",\"timestamp\":\"2027-01-01T12:%02d:00.000Z\","
+                                            "\"message\":{\"role\":\"user\",\"content\":\"%s\"}}\n", i, i, said[i]);
+        StringCchCatA(text, sizeof text, line);
+    }
+    StringCchPrintfW(path, ARRAYSIZE(path), L"%s\\%s.jsonl", sessions->transcripts, id);
+    return SaveFixtureFile(sessions->root.path, path, text, TRUE);
+}
+
+static BOOL ShowsPlace(const WCHAR *key, int place, int places)
+{
+    int is, of;
+    return SessionText_Place(key, &is, &of) && is == place && of == places;
+}
+
+/* The middle of the selected row's arrow that goes up or down. The sessions
+ * can be read again at any time, which makes the rows anew: the selected one
+ * is asked for each time. */
+static LPARAM ArrowPoint(HWND tree, BOOL down)
+{
+    RECT rc = { 0, 0, 0, 0 };
+    int height;
+    TreeView_GetItemRect(tree, TreeView_GetSelection(tree), &rc, FALSE);
+    height = rc.bottom - rc.top;
+    return MAKELPARAM(rc.right - MulDiv(12, (int)GetDpiForWindow(tree), 96), rc.top + (down ? height * 3 / 4 : height / 4));
+}
+
+typedef struct HoldWait { HWND tree; const WCHAR *key; int place; } HoldWait;
+
+/* The button stays down on an arrow (wherever the real mouse is) until the
+ * session shows that place. */
+static BOOL HeldToPlace(const void *context)
+{
+    const HoldWait *wait = (const HoldWait *)context;
+    int place, places;
+    SendMessageW(wait->tree, WM_MOUSEMOVE, MK_LBUTTON, ArrowPoint(wait->tree, FALSE));
+    return SessionText_Place(wait->key, &place, &places) && place == wait->place;
+}
+
+static void PressArrow(HWND tree, BOOL down)
+{
+    SendMessageW(tree, WM_MOUSEMOVE, 0, ArrowPoint(tree, down));
+    PumpMessages();   /* the real mouse is elsewhere: Windows says it left */
+    SendMessageW(tree, WM_LBUTTONDOWN, MK_LBUTTON, ArrowPoint(tree, down));
+}
+
+/* The words in the search box, then what Enter does in `focus`. */
+static void AskForText(HWND dialog, HWND focus)
+{
+    SetFocus(focus);
+    SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
+}
+
+/* The search in what the sessions say: the line that asks for it, the
+ * sessions found with their places, the arrows by the mouse and the
+ * keyboard, a menu, and what ends it. */
+static void CheckSessionsTextSearch(SessionsFixture *sessions)
+{
+    static const char *const kTen[] = { "Lighthouse one", "Nothing to see", "The lighthouse, twice: lighthouse" };
+    static const char *const kFifty[] = { "One more lighthouse" };
+    LayoutFixture *fixture = &sessions->layout;
+    HWND dialog = sessions->dialog, tree = sessions->tree, search = GetDlgItem(dialog, IDC_S_SEARCH);
+    WCHAR ten[SESSION_ID_CCH], fifty[SESSION_ID_CCH], title[64], text[256], expected[256];
+    HTREEITEM folder, row;
+    RECT first = { 0, 0, 0, 0 }, rc = { 0, 0, 0, 0 };
+    TreeWait wait;
+    HoldWait hold;
+    int menus;
+    SessionId(10, ten, ARRAYSIZE(ten));
+    SessionId(50, fifty, ARRAYSIZE(fifty));
+    Check(fixture, NULL, "what two sessions say is written", WriteTalk(sessions, 10, kTen, ARRAYSIZE(kTen)) && WriteTalk(sessions, 50, kFifty, ARRAYSIZE(kFifty)) &&
+          AwaitWritesRead(sessions, 3, L"Settled conversation D"));
+
+    SetWindowTextW(search, L"conversation 1");
+    PumpMessages();
+    for (folder = TreeView_GetRoot(tree), row = NULL; folder; folder = TreeView_GetNextSibling(tree, folder)) row = folder;
+    StringCchPrintfW(expected, ARRAYSIZE(expected), TR(L"Search \x201C%s\x201D in the text of the conversations"), L"conversation 1");
+    Check(fixture, tree, "the line that asks for the text comes under the titles found", TreeView_GetChild(tree, TreeView_GetRoot(tree)) && row &&
+          ItemTitle(tree, row, text, ARRAYSIZE(text)) && wcscmp(text, expected) == 0);
+    SetWindowTextW(search, L"lighthouse");
+    PumpMessages();
+    row = TreeView_GetRoot(tree);
+    StringCchPrintfW(expected, ARRAYSIZE(expected), TR(L"No session of \x201C%s\x201D matches \x201C%s\x201D."), sessions->profiles.items[0].name, L"lighthouse");
+    Check(fixture, tree, "with no title found, a line says so above it", TreeView_GetCount(tree) == 2 && ItemTitle(tree, row, text, ARRAYSIZE(text)) &&
+          wcscmp(text, expected) == 0 && SessionText_Known(&menus) == 0);
+
+    AskForText(dialog, search);
+    RowTitle(50, title, ARRAYSIZE(title));
+    wait.tree = tree;
+    wait.count = 0;
+    wait.title = title;
+    Check(fixture, tree, "Enter in the search box finds the sessions that say the words", PumpUntil(TreeShows, &wait, SNAPSHOT_TIMEOUT_MS));
+    folder = TreeView_GetRoot(tree);
+    row = NthChild(tree, folder, 0);
+    RowTitle(10, title, ARRAYSIZE(title));
+    Check(fixture, tree, "they come under In the text, the last used first", ItemTitle(tree, folder, text, ARRAYSIZE(text)) && wcscmp(text, TR(L"In the text")) == 0 &&
+          TreeView_GetCount(tree) == 3 && ItemTitle(tree, row, text, ARRAYSIZE(text)) && wcscmp(text, title) == 0);
+    Check(fixture, tree, "the first one is selected, as no session was", TreeView_GetSelection(tree) == row);
+    TreeView_GetItemRect(tree, folder, &first, FALSE);
+    TreeView_GetItemRect(tree, row, &rc, FALSE);
+    Check(fixture, tree, "a session found in the text has two lines", 2 * (rc.bottom - rc.top) >= 3 * (first.bottom - first.top));
+    Check(fixture, tree, "the last place is shown first", ShowsPlace(ten, 3, 3) && ShowsPlace(fifty, 1, 1));
+
+    PressArrow(tree, FALSE);
+    SendMessageW(tree, WM_LBUTTONUP, 0, ArrowPoint(tree, FALSE));
+    Check(fixture, tree, "the arrow up shows the place before", ShowsPlace(ten, 2, 3) && GetCapture() != tree);
+    PressArrow(tree, TRUE);
+    SendMessageW(tree, WM_LBUTTONUP, 0, ArrowPoint(tree, TRUE));
+    PressArrow(tree, TRUE);
+    SendMessageW(tree, WM_LBUTTONUP, 0, ArrowPoint(tree, TRUE));
+    Check(fixture, tree, "the arrow down shows the next one, and nothing after the last", ShowsPlace(ten, 3, 3));
+    PressArrow(tree, FALSE);
+    /* Claude Code writes meanwhile: the rows are made again under the mouse. */
+    Check(fixture, tree, "the sessions are read again while an arrow is held down",
+          WriteSession(sessions, UNKNOWN_ROW + 19, sessions->folders[1], L"A lighthouse meanwhile", FIXTURE_TIME - 52000, FALSE) &&
+          AwaitTitle(sessions, L"A lighthouse meanwhile"));
+    Check(fixture, tree, "the arrow is still held", GetCapture() == tree);
+    hold.tree = tree;
+    hold.key = ten;
+    hold.place = 1;
+    Check(fixture, tree, "held down, an arrow goes on", PumpUntil(HeldToPlace, &hold, SNAPSHOT_TIMEOUT_MS));
+    SendMessageW(tree, WM_LBUTTONUP, 0, ArrowPoint(tree, FALSE));
+    SendMessageW(tree, WM_MOUSELEAVE, 0, 0);
+    SendMessageW(tree, WM_KEYDOWN, VK_F3, 0);
+    SendMessageW(tree, WM_KEYUP, VK_F3, 0);
+    Check(fixture, tree, "F3 shows the next place of the session selected", ShowsPlace(ten, 2, 3) && ShowsPlace(fifty, 1, 1));
+
+    menus = fixture->openMenus;
+    SendMessageW(tree, WM_CONTEXTMENU, (WPARAM)tree, (LPARAM)-1);
+    Check(fixture, tree, "the keyboard opens a session's menu", fixture->openMenus == menus + 1);
+
+    Check(fixture, tree, "sessions read again", WriteSession(sessions, UNKNOWN_ROW + 20, sessions->folders[1], L"A lighthouse in its title", FIXTURE_TIME - 51000, FALSE) &&
+          AwaitTitle(sessions, L"A lighthouse in its title"));
+    row = TreeView_GetSelection(tree);
+    Check(fixture, tree, "what was found stays, with its place, when the sessions are read again", ShowsPlace(ten, 2, 3) && ItemTitle(tree, row, text, ARRAYSIZE(text)) &&
+          wcscmp(text, title) == 0 && ItemTitle(tree, TreeView_GetParent(tree, row), text, ARRAYSIZE(text)) && wcscmp(text, TR(L"In the text")) == 0);
+
+    SetWindowTextW(search, L"lighthouse keeper");
+    PumpMessages();
+    Check(fixture, tree, "other words end the search", TreeView_GetCount(tree) == 2 && !ShowsPlace(ten, 2, 3));
+    /* The line, from the keyboard. */
+    TreeView_SelectItem(tree, NthChild(tree, NULL, 1));
+    AskForText(dialog, tree);
+    StringCchPrintfW(expected, ARRAYSIZE(expected), TR(L"\x201C%s\x201D is not in the text of the conversations."), L"lighthouse keeper");
+    wait.title = expected;
+    Check(fixture, tree, "words that no session says: a line says so", PumpUntil(TreeShows, &wait, SNAPSHOT_TIMEOUT_MS) && TreeView_GetCount(tree) == 1);
+    SetWindowTextW(search, L"");
+    PumpMessages();
+    Check(fixture, tree, "with no words, the sessions alone", TreeView_GetCount(tree) > SESSION_ROWS);
+}
+
 /* Hovering `x` lights the Actions box under `inside` (the box lights whole). */
 static BOOL ActionsBoxLit(HWND parts, int x, POINT inside)
 {
@@ -2862,6 +3032,7 @@ static void CheckPopulatedSessions(void)
                 CheckSessionsUnderStream(&sessions);
                 CheckSessionsDoubleClick(&sessions);
                 CheckSessionsFocus(&sessions);
+                CheckSessionsTextSearch(&sessions);
             }
         }
         CloseSessionsFixture(&sessions);

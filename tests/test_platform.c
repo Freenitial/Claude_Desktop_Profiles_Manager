@@ -2757,8 +2757,89 @@ static BOOL FixtureRefuseWatcher(const WCHAR *exe, const WCHAR *args, DWORD *pid
     return FixtureRefuseSpawn(exe, args, pid);
 }
 
+/* Nothing of Explorer's is used: what it answers is this test's. */
+typedef LONG (NTAPI *AnnouncementCallback)(ULONG64 state, ULONG number, void *type, void *context, const void *data, ULONG size);
+typedef struct FixtureResolver FixtureResolver;
+typedef struct FixtureResolverMethods {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(FixtureResolver *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(FixtureResolver *);
+    ULONG (STDMETHODCALLTYPE *Release)(FixtureResolver *);
+    void *others[5];
+    HRESULT (STDMETHODCALLTYPE *GetBestShortcutForAppID)(FixtureResolver *, LPCWSTR, IShellItem **);
+} FixtureResolverMethods;
+struct FixtureResolver { const FixtureResolverMethods *methods; };
+
+static HWND g_cacheTimerWindow;
+static AnnouncementCallback g_announcement;   /* while the watcher listens */
+static BOOL g_noAnnouncements;
+static IShellItem *g_knownShortcut;
+static int g_noticesBeforeRing;
+
+/* The timer rings as soon as its window is found. */
+static HWND WINAPI FixtureFindCacheTimer(HWND parent, HWND after, LPCWSTR className, LPCWSTR title)
+{
+    if (parent != HWND_MESSAGE || after || className || !title || wcscmp(title, L"AppResolver_NotifyWnd") != 0) return NULL;
+    g_noticesBeforeRing = g_shortcutNoticeCount;
+    return g_cacheTimerWindow;
+}
+
+static LONG NTAPI FixtureSubscribe(void **subscription, ULONG64 state, ULONG number, AnnouncementCallback callback, void *context,
+                                   void *type, ULONG group, ULONG flags)
+{
+    (void)type; (void)group; (void)flags;
+    g_announcement = callback;
+    *subscription = &g_announcement;
+    if (number == 0) callback(state, 1, NULL, context, NULL, 0);   /* the last one, at once */
+    return 0;
+}
+
+static LONG NTAPI FixtureUnsubscribe(void *subscription)
+{
+    (void)subscription;
+    g_announcement = NULL;
+    return 0;
+}
+
+static FARPROC WINAPI FixtureNtdllFunction(HMODULE module, LPCSTR name)
+{
+    (void)module;
+    if (g_noAnnouncements) return NULL;
+    if (strcmp(name, "RtlSubscribeWnfStateChangeNotification") == 0) return (FARPROC)(void *)FixtureSubscribe;
+    return strcmp(name, "RtlUnsubscribeWnfNotificationWaitForCompletion") == 0 ? (FARPROC)(void *)FixtureUnsubscribe : NULL;
+}
+
+static ULONG STDMETHODCALLTYPE FixtureResolverRelease(FixtureResolver *self)
+{
+    (void)self;
+    return 1;
+}
+
+static HRESULT STDMETHODCALLTYPE FixtureKnownShortcut(FixtureResolver *self, LPCWSTR appId, IShellItem **item)
+{
+    (void)self; (void)appId;
+    *item = g_knownShortcut;
+    if (!g_knownShortcut) return E_FAIL;
+    IShellItem_AddRef(g_knownShortcut);
+    return S_OK;
+}
+
+static const FixtureResolverMethods kFixtureResolverMethods = { NULL, NULL, FixtureResolverRelease, { NULL }, FixtureKnownShortcut };
+static FixtureResolver g_fixtureResolver = { &kFixtureResolverMethods };
+
+/* The user's taskbar is not watched. */
+static HRESULT STDAPICALLTYPE FixtureCreateObject(REFCLSID id, LPUNKNOWN outer, DWORD context, REFIID iid, LPVOID *out)
+{
+    static const CLSID kResolver = { 0x660b90c8, 0x73a9, 0x4b58, { 0x8c, 0xae, 0x35, 0x5b, 0x7f, 0x55, 0x34, 0x1b } };
+    (void)outer; (void)context; (void)iid;
+    *out = IsEqualCLSID(id, &kResolver) ? &g_fixtureResolver : NULL;
+    return *out ? S_OK : REGDB_E_CLASSNOTREG;
+}
+
 #define OpenEventW FixtureOpenStopEvent
 #define CreateEventW FixtureUnnamedEvent
+#define FindWindowExW FixtureFindCacheTimer
+#define GetProcAddress FixtureNtdllFunction
+#define CoCreateInstance FixtureCreateObject
 #define OpenMutexW FixtureNoNamedMutex
 #define EnumWindows FixtureEnumWatcherWindows
 #define GetClassNameW FixtureWindowClass
@@ -2811,6 +2892,9 @@ static BOOL FixtureRefuseWatcher(const WCHAR *exe, const WCHAR *args, DWORD *pid
 #include "../src/taskbar.c"
 #undef OpenEventW
 #undef CreateEventW
+#undef FindWindowExW
+#undef GetProcAddress
+#undef CoCreateInstance
 #undef OpenMutexW
 #undef EnumWindows
 #undef GetClassNameW
@@ -2946,8 +3030,7 @@ static void CheckStopDuringRegistration(void)
     EndBusyWatcher();
 }
 
-/* Once Explorer knows the profile's changed shortcuts, the taskbar is told
- * where each one was, then that each has changed. */
+/* The taskbar is told of the changed shortcuts. */
 static void CheckShortcutNotices(void)
 {
     WCHAR made[MAX_PATH], windows[MAX_PATH];
@@ -2990,6 +3073,104 @@ static void CheckShortcutNotices(void)
     }
     ZeroMemory(&g_watch, sizeof g_watch);
     g_labelBefore[0] = 0;
+}
+
+static int g_cacheTimerRings;
+
+static LRESULT CALLBACK CacheTimerProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    if (message == WM_TIMER && wParam == CACHE_TIMER) g_cacheTimerRings++;
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+static void PumpFixtureWindows(void)
+{
+    MSG message;
+    while (PeekMessageW(&message, g_cacheTimerWindow, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+    while (PeekMessageW(&message, g_watchWindow, WM_WATCH_SHORTCUT, WM_WATCH_SHORTCUT, PM_REMOVE)) DispatchMessageW(&message);
+}
+
+static HWND MakeFixtureWindow(const WCHAR *className, WNDPROC procedure)
+{
+    WNDCLASSEXW windowClass;
+    ZeroMemory(&windowClass, sizeof windowClass);
+    windowClass.cbSize = sizeof windowClass;
+    windowClass.lpfnWndProc = procedure;
+    windowClass.hInstance = GetModuleHandleW(NULL);
+    windowClass.lpszClassName = className;
+    if (!RegisterClassExW(&windowClass)) return NULL;
+    return CreateWindowExW(0, className, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, windowClass.hInstance, NULL);
+}
+
+static void AnswerWithShortcutAsItIs(const WCHAR *lnk)
+{
+    if (g_knownShortcut) IShellItem_Release(g_knownShortcut);
+    if (FAILED(SHCreateItemFromParsingName(lnk, NULL, &IID_IShellItem, (void **)&g_knownShortcut))) g_knownShortcut = NULL;
+}
+
+/* A changed shortcut reaches the button once Explorer knows it as it is. */
+static void CheckShortcutAnnouncement(void)
+{
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    ShortcutPath lnk;
+    FILETIME later;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    ULARGE_INTEGER ticks;
+    g_watchWindow = MakeFixtureWindow(L"PlatformTestShortcutWatcher", WatchProc);
+    g_cacheTimerWindow = MakeFixtureWindow(L"PlatformTestCacheTimer", CacheTimerProc);
+    if (Prepared("private windows for the watcher and Explorer's timer", g_watchWindow && g_cacheTimerWindow) &&
+        Prepared("a private file for a shortcut", JoinPath(g_root, L"Claude (Fixture).lnk", lnk, ARRAYSIZE(lnk)) &&
+                 (file = CreateFileW(lnk, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)) != INVALID_HANDLE_VALUE)) {
+        AnswerWithShortcutAsItIs(lnk);
+        GetSystemTimeAsFileTime(&later);
+        ticks.LowPart = later.dwLowDateTime;
+        ticks.HighPart = later.dwHighDateTime;
+        ticks.QuadPart += 4 * 10000000ULL;
+        later.dwLowDateTime = ticks.LowPart;
+        later.dwHighDateTime = ticks.HighPart;
+        SetFileTime(file, NULL, NULL, &later);
+        CloseHandle(file);
+
+        g_shortcutNoticeCount = g_cacheTimerRings = g_noticesBeforeRing = 0;
+        AwaitShortcut(&lnk, 1);
+        Check("Explorer is told of a changed shortcut...",
+              g_shortcutNoticeCount == 1 && g_shortcutNotices[0].event == SHCNE_UPDATEITEM && Core_PathEquals(g_shortcutNotices[0].before, lnk));
+        PumpFixtureWindows();
+        Check("...then the timer of its cache rings, once", g_cacheTimerRings == 1 && g_noticesBeforeRing == 1);
+        Check("a cache from before the change is not taken: the button waits", g_awaitingShortcut && g_announcement && !g_retagging);
+        AnswerWithShortcutAsItIs(lnk);
+        if (g_announcement) g_announcement(CACHE_IN_USE, 2, NULL, NULL, NULL, 0);
+        PumpFixtureWindows();
+        Check("the button is updated once the cache in use has the shortcut as it is, and nothing is listened to any more",
+              !g_awaitingShortcut && !g_announcement && g_retagging);
+        g_retagging = FALSE;
+        KillTimer(g_watchWindow, TIMER_RETAG);
+
+        g_noAnnouncements = TRUE;
+        AwaitShortcut(&lnk, 1);
+        PumpFixtureWindows();
+        Check("without announcements the button waits for its timer...", g_awaitingShortcut && !g_retagging);
+        SendMessageW(g_watchWindow, WM_TIMER, TIMER_SHORTCUT, 0);
+        Check("...which updates it", !g_awaitingShortcut && g_retagging);
+        g_noAnnouncements = g_retagging = FALSE;
+        KillTimer(g_watchWindow, TIMER_RETAG);
+
+        DeleteFileW(lnk);
+        AwaitShortcut(&lnk, 1);
+        PumpFixtureWindows();
+        Check("a shortcut that is gone is not taken for a known one", g_awaitingShortcut);
+        StopAwaitingShortcut();
+    }
+    if (g_knownShortcut) IShellItem_Release(g_knownShortcut);
+    g_knownShortcut = NULL;
+    if (g_watchWindow) DestroyWindow(g_watchWindow);
+    if (g_cacheTimerWindow) DestroyWindow(g_cacheTimerWindow);
+    g_watchWindow = g_cacheTimerWindow = NULL;
+    UnregisterClassW(L"PlatformTestShortcutWatcher", GetModuleHandleW(NULL));
+    UnregisterClassW(L"PlatformTestCacheTimer", GetModuleHandleW(NULL));
+    ZeroMemory(&g_watch, sizeof g_watch);
+    g_shortcutNoticeCount = 0;
+    if (SUCCEEDED(com)) CoUninitialize();
 }
 
 static void CheckWatcherStops(void)
@@ -4640,6 +4821,34 @@ static HANDLE WINAPI FixtureOpenPrivateEvent(DWORD access, BOOL inherit, LPCWSTR
 static ULONGLONG g_stepClock = 1000000;
 static ULONGLONG FixtureStepClock(void) { return g_stepClock; }
 
+/* Main, as the watcher of another profile finds it when Claude is updated. */
+static BOOL g_placeClosedForUpdate;
+static HANDLE g_placeRestarted;         /* stands in for the Claude Windows restarted, NULL for any other */
+
+static BOOL FixturePlaceClosedForUpdate(const ClaudePackage *package, const Profile *profile)
+{
+    (void)package; (void)profile;
+    return g_placeClosedForUpdate;
+}
+
+static HANDLE FixturePlaceRestarted(const Profile *stock)
+{
+    HANDLE copy = NULL;
+    (void)stock;
+    if (g_placeRestarted)
+        DuplicateHandle(GetCurrentProcess(), g_placeRestarted, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    return copy;
+}
+
+static HANDLE WINAPI FixturePlaceMutex(LPSECURITY_ATTRIBUTES security, BOOL owner, LPCWSTR name)
+{
+    return CreateMutexW(security, owner, PrivateEventName(name));
+}
+
+#define Claude_ClosedForUpdate FixturePlaceClosedForUpdate
+#define Claude_StartedByWindows FixturePlaceRestarted
+#define CreateMutexW FixturePlaceMutex
+#define ClaudeUpdate_KeepMainClosed TestedClaudeUpdate_KeepMainClosed
 #define ClaudeUpdate_Watch TestedClaudeUpdate_Watch
 #define ClaudeUpdate_StopWatching TestedClaudeUpdate_StopWatching
 #define ClaudeUpdate_IsUnderWay TestedClaudeUpdate_IsUnderWay
@@ -4657,7 +4866,12 @@ BOOL ClaudeUpdate_IsUnderWay(void);
 void ClaudeUpdate_HoldStarts(void);
 void ClaudeUpdate_ReleaseStarts(void);
 HANDLE ClaudeUpdate_HeldUntil(void);
+void ClaudeUpdate_KeepMainClosed(const ClaudePackage *pkg, const Profile *stock);
 #include "../src/claude-update.c"
+#undef Claude_ClosedForUpdate
+#undef Claude_StartedByWindows
+#undef CreateMutexW
+#undef ClaudeUpdate_KeepMainClosed
 #undef ClaudeUpdate_Watch
 #undef ClaudeUpdate_StopWatching
 #undef ClaudeUpdate_IsUnderWay
@@ -4865,6 +5079,77 @@ static void CheckUpdateWatch(void)
     Check("a watch that Windows refuses leaves nothing behind", !TestedClaudeUpdate_Watch() && !g_catalogHandler && g_catalogObjects == 0);
 }
 
+/* What a Claude that starts sends the one it finds: its answer. */
+static BOOL PlaceAnswers(HWND place)
+{
+    static WCHAR said[] = L"START";
+    COPYDATASTRUCT sent = { 0 };
+    sent.cbData = sizeof said;
+    sent.lpData = said;
+    return SendMessageW(place, WM_COPYDATA, 0, (LPARAM)&sent) == TRUE;
+}
+
+static BOOL PlaceGoesAway(HWND place)
+{
+    const ULONGLONG end = GetTickCount64() + FIXTURE_WAIT_MS;
+    MSG message;
+    while (IsWindow(place) && GetTickCount64() < end) {
+        MsgWaitForMultipleObjects(0, NULL, FALSE, SHORT_WAIT_MS, QS_ALLINPUT);
+        while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+    }
+    return !IsWindow(place);
+}
+
+static void CheckMainKeptClosed(void)
+{
+    static Profile stock;
+    static ClaudePackage package;
+    WCHAR lock[MAX_PATH];
+    HWND place, running;
+    if (!Prepared("name Main's private folder",
+                  JoinPath(g_root, L"KeptMain", stock.dataDir, ARRAYSIZE(stock.dataDir)) &&
+                  SUCCEEDED(StringCchCopyW(stock.storageDir, ARRAYSIZE(stock.storageDir), stock.dataDir)) &&
+                  JoinPath(stock.dataDir, CLAUDE_LOCK_FILE, lock, ARRAYSIZE(lock))))
+        return;
+    StringCchCopyW(stock.folder, ARRAYSIZE(stock.folder), STOCK_FOLDER);
+    stock.isStock = TRUE;
+#define PLACE() FindWindowExW(HWND_MESSAGE, NULL, L"Chrome_MessageWindow", stock.dataDir)
+    TestedClaudeUpdate_KeepMainClosed(&package, &stock);
+    Check("a Main that never ran has no place to keep, and its folder is not made", !PLACE() && !Util_DirExists(stock.dataDir) && !g_placeMutex);
+    if (!Prepared("make Main's private folder", CreateDirectoryW(stock.dataDir, NULL))) return;
+
+    g_placeClosedForUpdate = TRUE;
+    TestedClaudeUpdate_KeepMainClosed(&package, &stock);
+    Check("a Main closed by the update itself comes back: its place is left", !PLACE() && !Util_FileExists(lock) && !g_placeMutex);
+    g_placeClosedForUpdate = FALSE;
+
+    TestedClaudeUpdate_KeepMainClosed(&package, &stock);
+    place = PLACE();
+    Check("a Main closed before it has its place kept, as a Claude that runs has one", place && Util_FileExists(lock));
+    Check("...which this program does not take for a Claude", !Claude_IsRunning(&stock));
+    TestedClaudeUpdate_KeepMainClosed(&package, &stock);
+    Check("...once", PLACE() == place && !FindWindowExW(HWND_MESSAGE, place, L"Chrome_MessageWindow", stock.dataDir));
+    g_placeRestarted = CreateEventW(NULL, TRUE, FALSE, NULL);
+    Check("the Claude that Windows restarts is told that Main runs", PlaceAnswers(place));
+    Check("...and still finds both marks until it ends", PLACE() == place && Util_FileExists(lock));
+    SetEvent(g_placeRestarted);
+    Check("then nothing is left", PlaceGoesAway(place) && !Util_FileExists(lock) && !g_placeMutex);
+    CloseHandle(g_placeRestarted);
+    g_placeRestarted = NULL;
+
+    TestedClaudeUpdate_KeepMainClosed(&package, &stock);
+    place = PLACE();
+    Check("the place is kept again at the next update", place && Util_FileExists(lock));
+    Check("a Claude the user asked for finds the place free at once", !PlaceAnswers(place) && !PLACE() && !Util_FileExists(lock));
+    Check("...and the window goes away", PlaceGoesAway(place) && !g_placeMutex);
+
+    running = CreateWindowExW(0, L"Chrome_MessageWindow", stock.dataDir, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    TestedClaudeUpdate_KeepMainClosed(&package, &stock);
+    Check("the place of a Main that runs is its own", running && PLACE() == running && !Util_FileExists(lock) && !g_placeMutex);
+    DestroyWindow(running);
+#undef PLACE
+}
+
 static void CheckRouteFailures(void)
 {
     ResetRoute(2);
@@ -4992,10 +5277,9 @@ static BOOL FixtureNotifyPackage(ClaudePackage *package) { ZeroMemory(package, s
 static int FixtureNotifyTopmost(const ProfileList *list) { (void)list; return g_notifyTopmost; }
 static void FixtureNotifyTheme(void) { }
 
-/* Who is in front, as Windows 10 keeps it. The program it calls may come
- * forward itself; it lets the others come only once it is in front. A window
- * that comes is announced first and has its place a moment later (never
- * without help, when it needs some), unless the one in front leaves first. */
+/* Who is in front. A window that comes is announced first and has its place
+ * a moment later (never without help, when it needs some), unless the one in
+ * front leaves first. */
 static HWND WINAPI FixtureNotifyFront(void) { return g_notifyFront; }
 
 static BOOL WINAPI FixtureNotifyAllow(DWORD processId)
@@ -5369,6 +5653,20 @@ static BOOL WINAPI FixtureLinkRemoval(LPCWSTR path)
     return FALSE;
 }
 
+/* The taskbar, after a window of another program that looks like it. */
+#define OTHER_PROGRAM_BAR ((HWND)(INT_PTR)0x71)
+#define REAL_TASKBAR      ((HWND)(INT_PTR)0x72)
+static BOOL g_taskbarRuns;
+
+static HWND WINAPI FixtureTaskbarWindows(HWND parent, HWND after, LPCWSTR className, LPCWSTR title)
+{
+    (void)title;
+    if (parent) return parent == REAL_TASKBAR && wcscmp(className, TASKBAR_BANDS_CLASS) == 0 ? (HWND)(INT_PTR)0x73 : NULL;
+    if (wcscmp(className, TASKBAR_WINDOW_CLASS) != 0) return NULL;
+    if (!after) return OTHER_PROGRAM_BAR;
+    return after == OTHER_PROGRAM_BAR && g_taskbarRuns ? REAL_TASKBAR : NULL;
+}
+
 /* The copy of util.c compiled here finds no real folder: its log has nowhere to go. */
 static HRESULT WINAPI FixtureNoKnownFolder(REFKNOWNFOLDERID folder, DWORD flags, HANDLE token, PWSTR *path)
 {
@@ -5435,6 +5733,8 @@ static HANDLE WINAPI FixtureUnnamedLogMutex(LPSECURITY_ATTRIBUTES security, BOOL
 #define Util_ReadStart TestedUtil_ReadStart
 #define Util_SaveFile TestedUtil_SaveFile
 #define Util_WriteWhole TestedUtil_WriteWhole
+#define FindWindowExW FixtureTaskbarWindows
+#define Util_Taskbar TestedUtil_Taskbar
 #define Util_Lock TestedUtil_Lock
 #define Util_Unlock TestedUtil_Unlock
 #define Util_FileTimeMs TestedUtil_FileTimeMs
@@ -5492,11 +5792,21 @@ static HANDLE WINAPI FixtureUnnamedLogMutex(LPSECURITY_ATTRIBUTES security, BOOL
 #undef Util_ReadStart
 #undef Util_SaveFile
 #undef Util_WriteWhole
+#undef FindWindowExW
+#undef Util_Taskbar
 #undef Util_Lock
 #undef Util_Unlock
 #undef Util_FileTimeMs
 #undef Util_ExtendedPath
 #undef Util_FindFiles
+
+static void CheckTaskbarWindow(void)
+{
+    g_taskbarRuns = TRUE;
+    Check("another program's window of the taskbar's class is not taken for the taskbar", TestedUtil_Taskbar() == REAL_TASKBAR);
+    g_taskbarRuns = FALSE;
+    Check("nor when there is no taskbar", TestedUtil_Taskbar() == NULL);
+}
 
 /* The program's own Util_EnsureDir, linked from util.c. */
 static void CheckEnsureDir(void)
@@ -5892,6 +6202,7 @@ int wmain(int argc, WCHAR **argv)
     }
     EndInstallFixture();
     CheckShortcutNotices();
+    CheckShortcutAnnouncement();
     CheckWatcherStops();
     CheckWatcherLife();
     CheckLateDownloads();
@@ -5903,11 +6214,13 @@ int wmain(int argc, WCHAR **argv)
     CheckRouteNarrowed();
     CheckRouteDuringUpdate();
     CheckUpdateWatch();
+    CheckMainKeptClosed();
     CheckRouteFailures();
     CheckLauncherRun();
     CheckNotificationClicks();
     CheckNotificationClass();
     CheckNotificationRegistration();
+    CheckTaskbarWindow();
     CheckEnsureDir();
     CheckRecycleResults();
     CheckProfileRemovalErrors();

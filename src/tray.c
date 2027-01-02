@@ -3,19 +3,10 @@
  *
  * Each Claude shows its own icon in the notification area (while its tray
  * setting is on): Claude's white or dark glyph, after the apps' light or dark
- * choice. The icon belongs to the Claude process's hidden
- * Electron_NotifyIconHostWindow, and Shell_NotifyIcon(NIM_MODIFY) on that
- * window and the icon's ID changes it from another process: the profile's
- * watcher gives it the profile's color and name.
- *
- * Measured (docs/HOW-IT-WORKS.md says on which versions): Electron numbers a
- * process's tray icons from 3 up (a new number each time Claude re-creates
- * its icon), and NIM_MODIFY with no flags only tells whether an ID exists.
- * Claude sets its own image again when Explorer restarts and when the app
- * theme changes; the watcher paints the icon again after those events, and
- * at the size of a new display scale (see taskbar.c). Turning Claude's tray
- * setting off and on again while it runs brings Claude's own icon back until
- * the next of those events.
+ * choice. The profile's watcher gives it the profile's color and name, and
+ * does so again when Claude or Windows sets another image. Turning Claude's
+ * tray setting off and on again while it runs brings Claude's own icon back
+ * until then.
  */
 #include "app.h"
 #include <shellapi.h>
@@ -115,7 +106,7 @@ static BOOL UsesLightTheme(const WCHAR *value, BOOL missingIsLight)
  * system DPI stays the one of the sign-in). */
 static int NotificationIconSize(void)
 {
-    HWND taskbar = FindWindowW(TASKBAR_WINDOW_CLASS, NULL);
+    const HWND taskbar = Util_Taskbar();
     UINT dpi = taskbar ? GetDpiForWindow(taskbar) : 0;
     return GetSystemMetricsForDpi(SM_CXSMICON, dpi ? dpi : GetDpiForSystem());
 }

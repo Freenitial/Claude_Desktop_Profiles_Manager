@@ -1,22 +1,13 @@
 /*
  * Per-profile taskbar buttons (part of the Taskbar Module: see LICENSE).
  *
- * Every Claude window carries Claude's package identity, so the taskbar puts
- * all profiles under one Claude button. The watcher (--watch <folder>), started
- * when Claude Desktop Profiles Manager opens a profile, gives that profile's
- * windows, through their shell property store, the AppUserModelID its
- * shortcuts carry with a relaunch command, name and badged icon: they get their
- * own button, and pinning it pins the profile. It colors the profile's
- * notification-area icon (tray.c), acts only on events, exits with Claude, and
- * after a Claude update opens the profile again (docs/HOW-IT-WORKS.md). A
- * profile opened again while its watcher is ending goes to that watcher. At
- * uninstall it gives the windows and the icon back to Claude.
- *
- * After a new badge, a pinned profile's button follows its pin
- * (taskbar-pin.c); a button made from one of the profile's shortcuts, with
- * none of its windows in a snap group, is told the shortcut changed; otherwise
- * the windows go through a temporary ID, which moves the button to the end.
- * Either way, once Explorer knows the changed shortcut.
+ * The watcher (--watch <folder>), started when Claude Desktop Profiles Manager
+ * opens a profile, gives that profile's windows their own taskbar button, with
+ * the profile's badged icon and name. It colors the profile's notification-area
+ * icon (tray.c), acts only on events, exits with Claude, and after a Claude
+ * update opens the profile again (docs/HOW-IT-WORKS.md). A profile opened again
+ * while its watcher is ending goes to that watcher. At uninstall it gives the
+ * windows and the icon back to Claude.
  */
 #include "app.h"
 #include <appmodel.h>
@@ -29,19 +20,15 @@
 
 #define WATCH_CLASS       L"ClaudeDesktopProfilesManagerWatch"   /* the watcher's window, titled with its folder */
 #define WM_WATCH_REFRESH  (WM_APP + 1)   /* the badge or the windows' relaunch values changed (wParam: the shortcuts too) */
-#define WM_WATCH_APPS     (WM_APP + 2)   /* the Apps folder changed */
 #define WM_WATCH_TRAY     (WM_APP + 3)   /* the notification-area icon needs its color */
-#define WM_WATCH_RETAGGED (WM_APP + 4)   /* the taskbar shows the temporary ID's button */
+#define WM_WATCH_RETAGGED (WM_APP + 4)   /* the temporary ID's button is there */
 #define WM_WATCH_REOPENED (WM_APP + 5)   /* from a newer watcher: the profile opened again (wParam: its Claude's pid) */
-#define WM_WATCH_CACHES   (WM_APP + 6)   /* a file came or went where Explorer keeps its caches */
+#define WM_WATCH_SHORTCUT (WM_APP + 6)   /* Explorer may know the profile's shortcut now */
 #define TIMER_RETAG       1
-#define TIMER_APPS        2
-#define TIMER_APPS_LOOK   3
-#define RETAG_MS          1500   /* without UI Automation: time for the taskbar to show the temporary ID's button */
-#define RETAG_SAFETY_MS   5000   /* with it: in case its event never comes (it takes about 20 ms) */
-#define APPS_SAFETY_MS    5000   /* in case Explorer never says that it knows the changed shortcut (it takes about 2.6 s) */
-#define APPS_LOOK_MS      15     /* Explorer uses its new cache 2 to 30 ms after writing it (measured)... */
-#define APPS_LOOKS        20     /* ...with no event then: so many more looks */
+#define TIMER_SHORTCUT    2
+#define RETAG_MS          1500   /* when its button cannot be seen */
+#define RETAG_SAFETY_MS   5000   /* in case its button never shows */
+#define SHORTCUT_SAFETY_MS 5000  /* in case Explorer never knows */
 #define START_WAIT_MS     90000  /* Claude takes a moment to start */
 #define START_RECHECK_MS  100    /* one more look after its folder changed: its window follows at once */
 #define START_HANDOVER_MS 2000   /* on Windows 10, the Claude started can hand over to another process and exit */
@@ -53,13 +40,13 @@
 #define MAX_LINKS         64
 #define REG_ADVANCED      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"
 #define INTERIM_SUFFIX    L".refresh"
-#define BUTTON_ID_PREFIX  L"Appid: "   /* before the ID, in the UI Automation identifier of a Windows 11 button; a Windows 10 one is the ID alone */
+#define BUTTON_ID_PREFIX  L"Appid: "
 
 typedef struct WindowTag {
     WCHAR folder[FOLDER_CCH];
     WCHAR label[LABEL_CCH];                                      /* the profile's name */
     WCHAR aumid[AUMID_CCH];
-    WCHAR interimAumid[AUMID_CCH + ARRAYSIZE(INTERIM_SUFFIX)];   /* the temporary ID a new badge goes through */
+    WCHAR interimAumid[AUMID_CCH + ARRAYSIZE(INTERIM_SUFFIX)];
     WCHAR claudeAumid[RTL_FIELD_SIZE(ClaudePackage, aumid) / sizeof(WCHAR)];   /* Claude's own package ID: where the window goes back */
     WCHAR command[MAX_PATH + FOLDER_CCH + 32];
     WCHAR name[LABEL_CCH + 16];
@@ -75,9 +62,9 @@ static WindowTag g_watch;
 static ClaudePackage g_watchPkg;
 static HWND g_watchWindow;
 static UINT g_taskbarCreated;
-static BOOL g_waitingForApps, g_trayScheduled;
-static WCHAR g_labelBefore[LABEL_CCH];  /* the profile's name when the taskbar last took its shortcuts */
-static FILETIME g_buttonSince;          /* the taskbar made the profile's button then, or later */
+static BOOL g_awaitingShortcut, g_trayScheduled;
+static WCHAR g_labelBefore[LABEL_CCH];  /* the profile's name when its shortcuts last changed */
+static FILETIME g_buttonSince;          /* since when the profile has its button */
 static HANDLE g_started;                /* a Claude has started: the profile's, perhaps */
 static HANDLE g_reopened;               /* set while a newer start of the profile waits for this watcher... */
 static DWORD g_reopenedPid;             /* ...with the Claude process started for it (0: unknown) */
@@ -87,14 +74,12 @@ static HANDLE g_uninstalledQuit;
 
 /* ------------------------------------------- the temporary ID's button */
 
-/* A new taskbar button shows in UI Automation with an identifier naming its
- * ID: the temporary ID's button means the windows took that ID. */
 static IUIAutomation *g_uia;
 static IUIAutomationElement *g_taskbarElements[4];
 static int g_taskbarElementCount;
 static BOOL g_retagging;
 static WCHAR g_retagButton[AUMID_CCH + ARRAYSIZE(INTERIM_SUFFIX)];   /* the temporary ID */
-static SRWLOCK g_retagButtonLock = SRWLOCK_INIT;   /* read on a UI Automation thread */
+static SRWLOCK g_retagButtonLock = SRWLOCK_INIT;
 
 static HRESULT STDMETHODCALLTYPE HandlerQueryInterface(IUIAutomationStructureChangedEventHandler *self, REFIID riid, void **out)
 {
@@ -118,7 +103,7 @@ static ULONG STDMETHODCALLTYPE HandlerRelease(IUIAutomationStructureChangedEvent
     return 1;
 }
 
-/* Called on a UI Automation thread: it only posts to the watcher. */
+/* On another thread: it only posts to the watcher. */
 static HRESULT STDMETHODCALLTYPE HandlerEvent(IUIAutomationStructureChangedEventHandler *self, IUIAutomationElement *sender,
                                               enum StructureChangeType change, SAFEARRAY *runtimeId)
 {
@@ -159,8 +144,7 @@ static void StopWatchingButtons(void)
     SetRetagButton(L"");
 }
 
-/* Watches every taskbar (one per monitor) for the temporary ID's button.
- * FALSE when UI Automation cannot. */
+/* Watches for the temporary ID's button. FALSE when it cannot. */
 static BOOL WatchForButton(const WCHAR *interim)
 {
     const WCHAR *classes[] = { L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd" };
@@ -218,9 +202,8 @@ static BOOL HasId(IPropertyStore *store, const WCHAR *aumid)
     return HasValue(store, &PKEY_AppUserModel_ID, aumid, FALSE);
 }
 
-/* The window shows under Claude's own taskbar button: it has no ID of its
- * own, or Claude's. An artifact installed as an app has another, with an
- * icon and a pin of its own. */
+/* The window is under Claude's own taskbar button. An artifact installed as
+ * an app has its own. */
 static BOOL ShowsAsClaude(IPropertyStore *store)
 {
     PROPVARIANT variant;
@@ -257,15 +240,13 @@ typedef enum TagMode {
 
 static void SetRelaunch(IPropertyStore *store, const WindowTag *tag)
 {
-    /* Read by the taskbar when the ID changes: they go first. */
     SetValue(store, &PKEY_AppUserModel_RelaunchIconResource, tag->icon);
     SetValue(store, &PKEY_AppUserModel_RelaunchDisplayNameResource, tag->name);
     SetValue(store, &PKEY_AppUserModel_RelaunchCommand, tag->command);
 }
 
-/* TRUE when the window carries the profile's ID, or the temporary one while
- * it goes through it, with relaunch values other than the current ones
- * (TAG_RELAUNCH: then gets them): the taskbar does not read them by itself. */
+/* TRUE when the window is the profile's but shows it as it was
+ * (TAG_RELAUNCH: then it is brought up to date). */
 static BOOL TagWindow(HWND window, const WindowTag *tag, TagMode mode)
 {
     IPropertyStore *store = NULL;
@@ -660,9 +641,8 @@ static BOOL AnyWindowSnapped(void)
     return snapped;
 }
 
-/* The profile's shortcuts a button can be made from: on a desktop, in a Start
- * menu or by Windows for the button itself, carrying the profile's ID. A list
- * to free with HeapFree, or NULL. */
+/* The profile's shortcuts that matter for its button. A list to free with
+ * HeapFree, or NULL. */
 static ShortcutPath *ButtonShortcuts(DWORD *count)
 {
     const GUID *roots[] = { &FOLDERID_Desktop, &FOLDERID_PublicDesktop, &FOLDERID_StartMenu, &FOLDERID_CommonStartMenu, &FOLDERID_ImplicitAppShortcuts };
@@ -688,8 +668,7 @@ static ShortcutPath *ButtonShortcuts(DWORD *count)
     return paths;
 }
 
-/* Where shortcut `path` was when the taskbar last took it: a new name of the
- * profile renamed the ones named after it. */
+/* Where shortcut `path` was before the last change. */
 static const WCHAR *PathBefore(const WCHAR *path, WCHAR *out, size_t cch)
 {
     Profile now, before;
@@ -700,8 +679,7 @@ static const WCHAR *PathBefore(const WCHAR *path, WCHAR *out, size_t cch)
     return Shortcut_RenamedPath(path, &now, &before, out, cch) ? out : path;
 }
 
-/* The taskbar takes the changed shortcuts: the button's fresh ID list, which
- * can now be another one's, then its icon. */
+/* The taskbar takes the changed shortcuts. */
 static void NotifyShortcuts(const ShortcutPath *paths, DWORD count)
 {
     WCHAR before[MAX_PATH];
@@ -710,17 +688,7 @@ static void NotifyShortcuts(const ShortcutPath *paths, DWORD count)
     for (i = 0; i < count; i++) SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, paths[i], NULL);
 }
 
-static BOOL HasButtonShortcut(void)
-{
-    DWORD count;
-    ShortcutPath *paths = ButtonShortcuts(&count);
-    if (paths) HeapFree(GetProcessHeap(), 0, paths);
-    return count > 0;
-}
-
-/* The taskbar made the button from one of `paths`: from one that was there
- * already, or from the one Windows made for the button itself. It takes no
- * other later. */
+/* The button comes from one of `paths`. */
 static BOOL ButtonHasShortcut(const ShortcutPath *paths, DWORD count)
 {
     WCHAR windows[MAX_PATH];
@@ -745,16 +713,14 @@ static void FinishRetag(BOOL shown)
     Util_Log(L"%s has its own taskbar button again (%s)", g_watch.folder, shown ? L"its button was shown" : L"after a delay");
 }
 
-/* Explorer knows every shortcut through a cache, made again some 2 s after one
- * changes: a new file among its caches, then the new cache in use. Its
- * application resolver answers from the cache in use, here as in Explorer;
- * its interface is not documented. */
+/* The wait until Explorer knows a changed shortcut; a timer ends it when
+ * nothing comes. */
 typedef struct AppResolver AppResolver;
 typedef struct AppResolverMethods {
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(AppResolver *, REFIID, void **);
     ULONG (STDMETHODCALLTYPE *AddRef)(AppResolver *);
     ULONG (STDMETHODCALLTYPE *Release)(AppResolver *);
-    void *others[5];   /* the ID of a shortcut, a window or a process, a process's shortcut */
+    void *others[5];
     HRESULT (STDMETHODCALLTYPE *GetBestShortcutForAppID)(AppResolver *, LPCWSTR, IShellItem **);
 } AppResolverMethods;
 struct AppResolver { const AppResolverMethods *methods; };
@@ -762,76 +728,91 @@ struct AppResolver { const AppResolverMethods *methods; };
 static const CLSID kAppResolver = { 0x660b90c8, 0x73a9, 0x4b58, { 0x8c, 0xae, 0x35, 0x5b, 0x7f, 0x55, 0x34, 0x1b } };
 static const IID kAppResolverInterface = { 0xde25675a, 0x72de, 0x44b4, { 0x93, 0x73, 0x05, 0x17, 0x04, 0x50, 0xc1, 0x40 } };
 
-/* While g_waitingForApps: what the shortcut's change is known by. */
+#define CACHE_IN_USE       0x0D83063EA3BC5075ULL
+#define CACHE_TIMER_TITLE  L"AppResolver_NotifyWnd"
+#define CACHE_TIMER        2
+typedef LONG (NTAPI *StateCallback)(ULONG64 state, ULONG number, void *type, void *context, const void *data, ULONG size);
+typedef LONG (NTAPI *SubscribeFn)(void **subscription, ULONG64 state, ULONG number, StateCallback callback, void *context, void *type,
+                                  ULONG group, ULONG flags);
+typedef LONG (NTAPI *UnsubscribeFn)(void *subscription);
+
+/* While g_awaitingShortcut. */
 static AppResolver *g_resolver;
-static PIDLIST_ABSOLUTE g_shortcutBefore;
-static HANDLE g_cacheChanges, g_cacheWait;
-static int g_appsLooks;
+static void *g_cacheSubscription;
 
-/* The button's shortcut as Explorer knows it now, with its time (ILFree it);
- * NULL for none. */
-static PIDLIST_ABSOLUTE KnownShortcut(void)
+static FARPROC NtdllFunction(const char *name)
 {
-    PIDLIST_ABSOLUTE shortcut = NULL;
-    IShellItem *item = NULL;
-    if (g_resolver && SUCCEEDED(g_resolver->methods->GetBestShortcutForAppID(g_resolver, g_watch.aumid, &item)) && item) {
-        SHGetIDListFromObject((IUnknown *)item, &shortcut);
-        IShellItem_Release(item);
-    }
-    return shortcut;
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll ? GetProcAddress(ntdll, name) : NULL;
 }
 
-static BOOL IsShortcutKnown(void)
+/* On another thread: it only posts to the watcher. */
+static LONG NTAPI CacheInUse(ULONG64 state, ULONG number, void *type, void *context, const void *data, ULONG size)
 {
-    PIDLIST_ABSOLUTE now = KnownShortcut();
-    const UINT size = now ? ILGetSize(now) : 0, before = g_shortcutBefore ? ILGetSize(g_shortcutBefore) : 0;
-    const BOOL changed = size != before || (size && memcmp(now, g_shortcutBefore, size) != 0);
-    ILFree(now);
-    return changed || !g_resolver;
-}
-
-/* On a thread of Windows': it only posts to the watcher. */
-static VOID CALLBACK CachesChanged(PVOID unused, BOOLEAN timedOut)
-{
-    (void)unused; (void)timedOut;
-    PostMessageW(g_watchWindow, WM_WATCH_CACHES, 0, 0);
-    FindNextChangeNotification(g_cacheChanges);
+    (void)state; (void)number; (void)type; (void)context; (void)data; (void)size;
+    PostMessageW(g_watchWindow, WM_WATCH_SHORTCUT, 0, 0);
+    return 0;
 }
 
 static void StopAwaitingShortcut(void)
 {
-    g_waitingForApps = FALSE;
-    KillTimer(g_watchWindow, TIMER_APPS);
-    KillTimer(g_watchWindow, TIMER_APPS_LOOK);
-    if (g_cacheWait) UnregisterWaitEx(g_cacheWait, INVALID_HANDLE_VALUE);   /* once its thread is done */
-    if (g_cacheChanges) FindCloseChangeNotification(g_cacheChanges);
+    const UnsubscribeFn unsubscribe = (UnsubscribeFn)(void *)NtdllFunction("RtlUnsubscribeWnfNotificationWaitForCompletion");
+    g_awaitingShortcut = FALSE;
+    KillTimer(g_watchWindow, TIMER_SHORTCUT);
+    if (g_cacheSubscription && unsubscribe) unsubscribe(g_cacheSubscription);   /* once its thread is done */
     if (g_resolver) g_resolver->methods->Release(g_resolver);
-    ILFree(g_shortcutBefore);
-    g_cacheWait = g_cacheChanges = NULL;
+    g_cacheSubscription = NULL;
     g_resolver = NULL;
-    g_shortcutBefore = NULL;
 }
 
-/* The profile's shortcuts have changed: UpdateButton once Explorer knows it. */
-static void AwaitShortcut(void)
+/* A file as Explorer knows it. */
+static BOOL ToldFile(PCIDLIST_ABSOLUTE pidl, WIN32_FIND_DATAW *file)
 {
-    WCHAR local[MAX_PATH], caches[MAX_PATH];
-    StopAwaitingShortcut();
-    g_waitingForApps = TRUE;
-    if (FAILED(CoCreateInstance(&kAppResolver, NULL, CLSCTX_INPROC_SERVER, &kAppResolverInterface, (void **)&g_resolver))) g_resolver = NULL;
-    g_shortcutBefore = KnownShortcut();
-    if (Util_LocalAppData(local, ARRAYSIZE(local)) && SUCCEEDED(StringCchPrintfW(caches, ARRAYSIZE(caches), L"%s\\Microsoft\\Windows\\Caches", local))) {
-        g_cacheChanges = FindFirstChangeNotificationW(caches, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
-        if (g_cacheChanges == INVALID_HANDLE_VALUE) g_cacheChanges = NULL;
+    IShellFolder *folder = NULL;
+    PCUITEMID_CHILD child;
+    HRESULT hr = SHBindToParent(pidl, &IID_IShellFolder, (void **)&folder, &child);
+    if (SUCCEEDED(hr)) {
+        hr = SHGetDataFromIDListW(folder, child, SHGDFIL_FINDDATA, file, sizeof *file);
+        IShellFolder_Release(folder);
     }
-    if (g_cacheChanges && !RegisterWaitForSingleObject(&g_cacheWait, g_cacheChanges, CachesChanged, NULL, INFINITE, WT_EXECUTEDEFAULT)) g_cacheWait = NULL;
-    SetTimer(g_watchWindow, TIMER_APPS, APPS_SAFETY_MS, NULL);
+    return SUCCEEDED(hr);
 }
 
-/* The windows leave the profile's button for a temporary one and come back:
- * the taskbar makes the button again, at the end. The profile's ID comes back
- * once the taskbar shows the temporary ID's button, watched before the
- * windows take that ID. */
+/* Explorer knows the profile's shortcut as it is on the disk. */
+static BOOL IsShortcutKnown(void)
+{
+    WCHAR path[MAX_PATH];
+    WIN32_FIND_DATAW told, there;
+    PIDLIST_ABSOLUTE known = NULL, current = NULL;
+    IShellItem *item = NULL;
+    BOOL same = FALSE;
+    if (!g_resolver || FAILED(g_resolver->methods->GetBestShortcutForAppID(g_resolver, g_watch.aumid, &item)) || !item) return FALSE;
+    if (SUCCEEDED(SHGetIDListFromObject((IUnknown *)item, &known)) && SHGetPathFromIDListW(known, path) &&
+        (current = ILCreateFromPathW(path)) != NULL && ToldFile(known, &told) && ToldFile(current, &there))
+        same = CompareFileTime(&told.ftLastWriteTime, &there.ftLastWriteTime) == 0 && told.nFileSizeLow == there.nFileSizeLow;
+    ILFree(current);
+    ILFree(known);
+    IShellItem_Release(item);
+    return same;
+}
+
+/* The profile's shortcuts `paths` have changed: UpdateButton once Explorer
+ * knows it. */
+static void AwaitShortcut(const ShortcutPath *paths, DWORD count)
+{
+    const SubscribeFn subscribe = (SubscribeFn)(void *)NtdllFunction("RtlSubscribeWnfStateChangeNotification");
+    HWND timer = NULL;
+    DWORD i;
+    StopAwaitingShortcut();
+    g_awaitingShortcut = TRUE;
+    if (FAILED(CoCreateInstance(&kAppResolver, NULL, CLSCTX_INPROC_SERVER, &kAppResolverInterface, (void **)&g_resolver))) g_resolver = NULL;
+    for (i = 0; i < count; i++) SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, paths[i], NULL);
+    while ((timer = FindWindowExW(HWND_MESSAGE, timer, NULL, CACHE_TIMER_TITLE)) != NULL) PostMessageW(timer, WM_TIMER, CACHE_TIMER, 0);
+    if (!subscribe || subscribe(&g_cacheSubscription, CACHE_IN_USE, 0, CacheInUse, NULL, NULL, 0, 0) != 0) g_cacheSubscription = NULL;
+    SetTimer(g_watchWindow, TIMER_SHORTCUT, SHORTCUT_SAFETY_MS, NULL);
+}
+
+/* The button is made again, at the end. */
 static void StartRetag(void)
 {
     StopAwaitingShortcut();
@@ -840,9 +821,8 @@ static void StartRetag(void)
     TagProcessWindows(&g_watch, TAG_REFRESH);
 }
 
-/* The button shows the profile as it is now. One made from a shortcut keeps
- * its place: the taskbar reloads the shortcut. A snapped window's button would
- * lose it then: it is made again, as one made without a shortcut is. */
+/* The button shows the profile as it is now, in its place when it can keep
+ * it. */
 static void UpdateButton(void)
 {
     DWORD count;
@@ -856,28 +836,19 @@ static void UpdateButton(void)
 /* A new badge or name (`linksChanged`: the profile's shortcuts have it too). */
 static void StartRefresh(BOOL linksChanged)
 {
+    ShortcutPath *paths = NULL;
+    DWORD count = 0;
     BOOL stale;
-    if (!g_waitingForApps) StringCchCopyW(g_labelBefore, ARRAYSIZE(g_labelBefore), g_watch.label);
+    if (!g_awaitingShortcut) StringCchCopyW(g_labelBefore, ARRAYSIZE(g_labelBefore), g_watch.label);
     ReloadTag();
     stale = TagProcessWindows(&g_watch, TAG_RELAUNCH);
     ScheduleTray();
-    /* A retag under way ends with the profile's ID again: the taskbar reads
-     * the new values then. */
     if (g_retagging || (!stale && !linksChanged)) return;
     if (TaskbarPin_HasAppId(g_watch.aumid)) return;
-    if (linksChanged && HasButtonShortcut()) AwaitShortcut();
-    else if (!g_waitingForApps) UpdateButton();
-}
-
-/* Something happened that can be Explorer learning of the shortcut: a new
- * cache is in use a moment after its file is there. */
-static void LookForShortcut(BOOL again)
-{
-    if (!g_waitingForApps) return;
-    if (!again) g_appsLooks = APPS_LOOKS;
-    if (IsShortcutKnown()) UpdateButton();
-    else if (g_appsLooks-- > 0) SetTimer(g_watchWindow, TIMER_APPS_LOOK, APPS_LOOK_MS, NULL);
-    else KillTimer(g_watchWindow, TIMER_APPS_LOOK);
+    if (linksChanged) paths = ButtonShortcuts(&count);
+    if (count) AwaitShortcut(paths, count);
+    else if (!g_awaitingShortcut) UpdateButton();
+    if (paths) HeapFree(GetProcessHeap(), 0, paths);
 }
 
 static LRESULT CALLBACK WatchProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -899,27 +870,15 @@ static LRESULT CALLBACK WatchProc(HWND window, UINT message, WPARAM wParam, LPAR
         FinishRetag(message == WM_WATCH_RETAGGED);
         return 0;
     }
-    if (message == WM_WATCH_APPS) {
-        PIDLIST_ABSOLUTE *pidls = NULL;
-        LONG event = 0;
-        HANDLE lock = SHChangeNotification_Lock((HANDLE)wParam, (DWORD)lParam, &pidls, &event);
-        if (lock) SHChangeNotification_Unlock(lock);
-    }
-    if (message == WM_WATCH_APPS || message == WM_WATCH_CACHES || (message == WM_TIMER && wParam == TIMER_APPS_LOOK)) {
-        LookForShortcut(message == WM_TIMER);
-        return 0;
-    }
-    if (message == WM_TIMER && wParam == TIMER_APPS) {
-        if (g_waitingForApps) UpdateButton();
+    if (message == WM_WATCH_SHORTCUT || (message == WM_TIMER && wParam == TIMER_SHORTCUT)) {
+        if (g_awaitingShortcut && (message == WM_TIMER || IsShortcutKnown())) UpdateButton();
         return 0;
     }
     if (message == WM_WATCH_REFRESH) {
         StartRefresh((BOOL)wParam);
         return 0;
     }
-    /* A new display scale changes the notification area's icon size. This
-     * hidden window gets no WM_DPICHANGED for it (measured), but
-     * WM_DISPLAYCHANGE; the size is read from the taskbar's scale. */
+    /* A new display scale changes the notification area's icon size. */
     if ((g_taskbarCreated && message == g_taskbarCreated) || message == WM_DISPLAYCHANGE ||
         (message == WM_SETTINGCHANGE && lParam && Core_EqualsI((const WCHAR *)lParam, L"ImmersiveColorSet"))) {
         ScheduleTray();
@@ -1251,12 +1210,14 @@ static HANDLE WatchUpdate(const WCHAR *folder)
 {
     ProfileList list;
     HANDLE ended = NULL;
-    int i;
+    int i, stock;
     ClaudeUpdate_HoldStarts();   /* before its log is read: a click can come at once */
     Profiles_Load(&list, &g_watchPkg);
     i = Profiles_Find(&list, folder);
     if (i >= 0 && Claude_ClosedForUpdate(&g_watchPkg, &list.items[i])) {
         Util_Log(L"%s closed for a Claude update", folder);
+        if (!list.items[i].isStock && (stock = Profiles_Find(&list, STOCK_FOLDER)) >= 0)
+            ClaudeUpdate_KeepMainClosed(&g_watchPkg, &list.items[stock]);
         ended = ClaudeUpdate_Watch();
     }
     if (!ended) ClaudeUpdate_ReleaseStarts();
@@ -1392,9 +1353,6 @@ int Taskbar_WatchRun(const WCHAR *folder, DWORD pid, void (*claudeRuns)(const WC
     WCHAR name[80], ran[ARRAYSIZE(g_watchPkg.fullName)];
     ProfileList list;
     HANDLE mutex = NULL, quit = NULL, handover = NULL, registration;
-    PIDLIST_ABSOLUTE apps = NULL;
-    ULONG appsNotify = 0;
-    HRESULT hr;
     int i, rc = 1;
 
     StringCchCopyW(g_watch.folder, ARRAYSIZE(g_watch.folder), folder);   /* the log names it */
@@ -1442,17 +1400,6 @@ int Taskbar_WatchRun(const WCHAR *folder, DWORD pid, void (*claudeRuns)(const WC
     registration = NULL;
     rc = 0;
     ClaudeUpdate_Watch();   /* the first steps of an update come before it closes Claude */
-    hr = SHGetKnownFolderIDList(&FOLDERID_AppsFolder, 0, NULL, &apps);
-    if (SUCCEEDED(hr)) {
-        SHChangeNotifyEntry entry;
-        entry.pidl = apps;
-        entry.fRecursive = FALSE;
-        appsNotify = SHChangeNotifyRegister(g_watchWindow, SHCNRF_ShellLevel | SHCNRF_NewDelivery, SHCNE_UPDATEDIR,
-                                            WM_WATCH_APPS, 1, &entry);
-        if (!appsNotify) Util_Log(L"taskbar watcher for %s: the Apps folder's changes cannot be followed", folder);
-    } else {
-        Util_Log(L"taskbar watcher for %s: the Apps folder cannot be found (0x%08lX)", folder, (unsigned long)hr);
-    }
     for (;;) {
         i = WaitForProfile(folder, pid, &list, quit, handover, START_WAIT_MS, NULL);
         if (i >= 0 && !PrepareTag(&g_watchPkg, &list.items[i], &g_watch)) {
@@ -1475,8 +1422,6 @@ int Taskbar_WatchRun(const WCHAR *folder, DWORD pid, void (*claudeRuns)(const WC
         Util_Log(L"taskbar watcher for %s goes on: the profile was opened again (Claude pid %lu)", folder, pid);
     }
     ClaudeUpdate_StopWatching();
-    if (appsNotify) SHChangeNotifyDeregister(appsNotify);
-    if (apps) CoTaskMemFree(apps);
     if (g_uia) IUIAutomation_Release(g_uia);
 
 done:

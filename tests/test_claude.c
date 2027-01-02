@@ -391,7 +391,7 @@ int wmain(void)
 {
     Fact app[] = {
         { "claude://resume?session=<id> imports that transcript into the running profile",
-          "Resume deep link: importing CLI session", "searchParams.get(\"session\")" },
+          "Resume deep link: importing CLI session", "\"session\"" },
         { "the link host is \"resume\"", ".Resume=\"resume\"" },
         { "the import creates the profile's entry itself", "Imported CLI session " },
         { "Claude logs when its data folder is virtualized by MSIX", "Filesystem virtualization active" },
@@ -468,7 +468,7 @@ int wmain(void)
           "process.env.CLAUDE_CODE_TMPDIR??", "process.platform===\"darwin\"?\"/tmp\":(0,\x01.tmpdir)()" },
         { "... with claude in it on Windows", "process.platform===\"win32\"?\"claude\":" },
         { "... removes the entry's staged import transcript (stagedTranscriptPath, in imported-staging)",
-          "\"imported-staging\"))&&await", "staged import transcript could not be removed on delete" },
+          "staged import transcript could not be removed on delete", ".promises.rm(" },
         { "... and a session's own scratch workspace when no other session works there", "scratch workspace removal on delete failed" },
         { "... the session's file-history, session-env, uploads, tasks and image-cache folders",
           "[\"file-history\",\"session-env\",\"uploads\",\"tasks\",\"image-cache\"]", "[\"startup-perf\",\".json\"]]" },
@@ -483,6 +483,8 @@ int wmain(void)
     };
     Fact exe[] = {
         { "a running Claude owns a Chrome_MessageWindow (running profiles, links)", "Chrome_MessageWindow", NULL, TRUE },
+        { "... and holds lockfile, both looked for by the next one (Main kept closed after an update)", "lockfile", "ProcessSingleton.TimeToNotify" },
+        { "Claude asks Windows to restart it after an update", "RegisterApplicationRestart" },
         { "Claude's notification-area icon sits on Electron_NotifyIconHostWindow", "Electron_NotifyIconHostWindow", NULL, TRUE },
         { "a Claude that restarts leaves a process that starts the next one (--type=relauncher)", "--type=relauncher", NULL, TRUE },
         /* Electron's names for the reasons of a Windows session end, as narrow text. */
@@ -492,6 +494,12 @@ int wmain(void)
     Fact cli[] = {
         { "Claude Code finds a transcript by id in any project when resuming", "tengu_transcript_id_scan_fallback" },
         { "Claude Code's temporary folders are in CLAUDE_CODE_TMPDIR when it is set", "CLAUDE_CODE_TMPDIR" },
+        /* Core_MessageText. */
+        { "Claude Code marks the lines of a transcript that nobody says: isCompactSummary", "isCompactSummary" },
+        { "... isVisibleInTranscriptOnly", "isVisibleInTranscriptOnly" },
+        { "... isApiErrorMessage", "isApiErrorMessage" },
+        { "... isSidechain", "isSidechain" },
+        { "... and keeps a message sent while it works as a queued_command", "queued_command" },
     };
     ClaudePackage pkg;
     WCHAR path[MAX_PATH], code[MAX_PATH];

@@ -1,19 +1,9 @@
 /*
  * Clicks on notifications: Claude's, and the manager's own.
  *
- * Every Claude window shows its notifications under the one identity of
- * Claude's package. On a click, the window that showed the notification is
- * told, and comes forward on what it was about; but Windows also starts the
- * package's entry, without --user-data-dir: the main profile, whose window
- * then covers the right one, or which opens when it was closed.
- *
- * Windows starts nothing when the identity names an activator, a COM class
- * that gets the click instead: CustomActivator under
- * HKCU\Software\Classes\AppUserModelId\<identity>, which it reads before the
- * package's manifest. That class is here: Windows starts this program for the
- * click (--notification). It lets the window that was told come forward, and
- * opens a profile itself only when none does: the notification was left by a
- * Claude closed since.
+ * A click on one of Claude's comes here (--notification), so that the window
+ * that showed it comes forward, and not the main profile. A profile is opened
+ * only when none does: the notification was left by a Claude closed since.
  *
  * The manager's own notification tells of a new version (announce.c): a click
  * on it opens the manager.
@@ -24,11 +14,11 @@
 #include <objbase.h>
 
 #define CLICK_WAIT_MS  20000   /* Windows calls right after it started this process */
-#define FRONT_WAIT_MS  1500    /* the window that was told shows within a few tenths of a second */
+#define FRONT_WAIT_MS  1500    /* the window shows within a few tenths of a second */
 #define ANSWER_WAIT_MS 500     /* the same after a button: most answers bring no window forward, and the user goes on where they were */
 #define OPEN_WAIT_MS   15000   /* a Claude that starts shows its window within a few seconds */
 #define MANAGER_WAIT_MS 5000
-#define PLACE_TRIES    20      /* PLACE_TRY_MS apart: a window announced in front gets there at once, or not without help */
+#define PLACE_TRIES    20      /* PLACE_TRY_MS apart */
 #define PLACE_TRY_MS   25
 
 /* {880CC9B1-FC81-4D97-BFB7-D39EDF598CFE} */
@@ -55,9 +45,8 @@ static BOOL ReadActivator(const WCHAR *key, WCHAR *activator, size_t cch)
     return Util_RegGetString(HKEY_CURRENT_USER, key, ACTIVATOR_VALUE, activator, cch) && activator[0];
 }
 
-/* Windows gives the clicks on Claude's notifications to this program. The
- * class comes first: an identity never names one that is not there. An
- * activator of someone else's is left. */
+/* Clicks on Claude's notifications come to this program. Another program's
+ * registration is left. */
 BOOL Notify_Register(const WCHAR *exe)
 {
     WCHAR command[MAX_PATH + 32], key[MAX_PATH], activator[64];
@@ -138,12 +127,8 @@ static void CALLBACK FrontChanged(HWINEVENTHOOK hook, DWORD event, HWND window, 
     LookInFront(window);
 }
 
-/* Any window may come to the front: Windows tells the one that showed the
- * notification once this program has answered. Windows 10 takes that leave
- * only from the program in front, not from one it merely lets come there
- * (the call then answers yes, and nobody can come): a window of ours goes in
- * front first, and stays there as long as the leave must last. What comes is
- * followed from before: a window already on its way is not missed. */
+/* Lets the window that showed the notification come to the front. What comes
+ * is followed from before: a window already on its way is not missed. */
 static void LetWindowsComeForward(void)
 {
     if (!g_front.events)
@@ -240,8 +225,7 @@ static BOOL PumpUntilSet(const BOOL *done, DWORD milliseconds)
 
 /* ---------------------------------------------------------- after a click */
 
-/* `window` was announced in front, before it has its place there: this
- * program, in front until then, must not leave meanwhile, and gives it. */
+/* Once `window` has its place in front, this program need not stay. */
 static void GivePlace(HWND window)
 {
     int i;
@@ -263,11 +247,9 @@ static const Profile *ProfileInFront(const ProfileList *list, DWORD milliseconds
     return g_front.profile;
 }
 
-/* A button's answer is for the window that showed it alone, and may leave it
- * behind (Allow, Deny): this process then ends, and the window the user was
- * in has the focus again. For the notification itself, no window in front
- * means that none was told: the Claude used last opens, else the default
- * profile. */
+/* A button's answer is for the window that showed it alone. For the
+ * notification itself, no window in front means that none is left: the
+ * Claude used last opens, else the default profile. */
 static int FollowClick(const WCHAR *arguments)
 {
     ProfileList list;
